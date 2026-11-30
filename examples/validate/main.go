@@ -1,9 +1,9 @@
-// Command validate demonstrates ValidateByKey (unscoped) and ValidateByID
-// with a populated Scope (product/policy/user/environment).
+// Command validate demonstrates ValidateByKeyWithScope pinned to a product,
+// and ValidateByID with a populated Scope (here: the machine fingerprint).
 //
 // Run:
 //
-//	go run ./examples/validate -account acct-123 -key lic-abc123
+//	go run ./examples/validate -account acct-123 -key lic-abc123 -product <product-uuid>
 package main
 
 import (
@@ -19,11 +19,12 @@ func main() {
 	var (
 		accountID = flag.String("account", "", "Tamga account ID (required)")
 		key       = flag.String("key", "", "license key to validate (required)")
+		productID = flag.String("product", "", "the product this program serves (required)")
 		baseURL   = flag.String("base-url", "", "override the API base URL (default https://api.tamga.sh)")
 	)
 	flag.Parse()
-	if *accountID == "" || *key == "" {
-		log.Fatal("usage: validate -account <account-id> -key <license-key> [-base-url <url>]")
+	if *accountID == "" || *key == "" || *productID == "" {
+		log.Fatal("usage: validate -account <account-id> -key <license-key> -product <product-id> [-base-url <url>]")
 	}
 
 	opts := []tamga.Option{tamga.WithLicenseKey(*key)}
@@ -37,12 +38,20 @@ func main() {
 
 	ctx := context.Background()
 
-	// ValidateByKey: no scope support, simplest way to check a raw key.
-	license, meta, err := client.ValidateByKey(ctx, *key)
+	// ValidateByKeyWithScope: a license key is valid for whichever product
+	// issued it, so always say which product you serve. A mismatch comes
+	// back as valid=false with PRODUCT_SCOPE_MISMATCH — the client checks the
+	// reply itself too, so even a server that drops the scope cannot pass
+	// another product's license.
+	license, meta, err := client.ValidateByKeyWithScope(ctx, *key, &tamga.Scope{Product: productID})
 	if err != nil {
-		log.Fatalf("ValidateByKey: %v", err)
+		log.Fatalf("ValidateByKeyWithScope: %v", err)
 	}
-	fmt.Printf("ValidateByKey: valid=%v code=%s license_id=%s\n", meta.Valid, meta.Code, license.ID)
+	// A nil error says nothing about validity — only meta does.
+	if !meta.IsValid() {
+		log.Fatalf("ValidateByKeyWithScope: not valid: %s (%s)", meta.Code, meta.Detail)
+	}
+	fmt.Printf("ValidateByKeyWithScope: valid=%v code=%s license_id=%s\n", meta.Valid, meta.Code, license.ID)
 
 	// ValidateByID with a populated Scope. Product/Policy/User/
 	// Environment/Entitlements/Fingerprint are all enforced server-side;
@@ -52,6 +61,7 @@ func main() {
 	// answers 422 SCOPE_NOT_SUPPORTED for them and fails the whole call,
 	// so the SDK drops them. See Scope's doc comment in license.go.
 	scope := &tamga.Scope{
+		Product:     productID,
 		Fingerprint: strPtr("this-machine-fingerprint"),
 	}
 	_, scopedMeta, err := client.ValidateByID(ctx, license.ID, &tamga.ValidateByIDOptions{

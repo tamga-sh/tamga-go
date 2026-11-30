@@ -7,15 +7,12 @@
 //
 //	go run ./examples/machine_lifecycle \
 //	  -account acct-123 -key lic-abc123 -license lic-id \
-//	  -fingerprint this-machine-fingerprint \
-//	  -rsa-pubkey <base64 SPKI DER RSA public key>
+//	  -fingerprint this-machine-fingerprint -product <product-id> \
+//	  -signing-key <base64 Ed25519 public key compiled into your build>
 package main
 
 import (
 	"context"
-	"crypto/rsa"
-	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,31 +24,27 @@ import (
 
 func main() {
 	var (
-		accountID    = flag.String("account", "", "Tamga account ID (required)")
-		key          = flag.String("key", "", "license key (required)")
-		licenseID    = flag.String("license", "", "license ID to activate a machine against (required)")
-		fingerprint  = flag.String("fingerprint", "", "this machine's fingerprint (required)")
-		rsaPubKeyB64 = flag.String("rsa-pubkey", "", "base64 SPKI DER RSA public key, for verifying the offline proof (required)")
-		heartbeat    = flag.Bool("heartbeat", false, "run a background HeartbeatScheduler for a few ticks before exiting")
+		accountID   = flag.String("account", "", "Tamga account ID (required)")
+		key         = flag.String("key", "", "license key (required)")
+		licenseID   = flag.String("license", "", "license ID to activate a machine against (required)")
+		fingerprint = flag.String("fingerprint", "", "this machine's fingerprint (required)")
+		signingKey  = flag.String("signing-key", "", "base64 Ed25519 account public key, for verifying the offline proof (required)")
+		productID   = flag.String("product", "", "product ID this client serves (required)")
+		heartbeat   = flag.Bool("heartbeat", false, "run a background HeartbeatScheduler for a few ticks before exiting")
 	)
 	flag.Parse()
-	if *accountID == "" || *key == "" || *licenseID == "" || *fingerprint == "" || *rsaPubKeyB64 == "" {
-		log.Fatal("usage: machine_lifecycle -account <account-id> -key <license-key> -license <license-id> -fingerprint <fp> -rsa-pubkey <base64-pubkey> [-heartbeat]")
+	if *accountID == "" || *key == "" || *licenseID == "" || *fingerprint == "" || *productID == "" || *signingKey == "" {
+		log.Fatal("usage: machine_lifecycle -account <account-id> -key <license-key> -license <license-id> -fingerprint <fp> -product <product-id> -signing-key <base64-ed25519-pubkey> [-heartbeat]")
 	}
-	rsaDER, err := base64.StdEncoding.DecodeString(*rsaPubKeyB64)
+	// The key set is compiled into the build, never fetched at runtime: a
+	// fetched set lets whoever controls the connection choose the keys that
+	// "verify" a proof.
+	keys, err := tamga.NewSigningKeySetFromPublicKeys(*signingKey)
 	if err != nil {
-		log.Fatalf("decode -rsa-pubkey: %v", err)
-	}
-	rsaPubAny, err := x509.ParsePKIXPublicKey(rsaDER)
-	if err != nil {
-		log.Fatalf("parse -rsa-pubkey: %v", err)
-	}
-	rsaPub, ok := rsaPubAny.(*rsa.PublicKey)
-	if !ok {
-		log.Fatalf("-rsa-pubkey did not contain an RSA public key, got %T", rsaPubAny)
+		log.Fatalf("-signing-key: %v", err)
 	}
 
-	client, err := tamga.New(*accountID, tamga.WithLicenseKey(*key))
+	client, err := tamga.New(*accountID, tamga.WithLicenseKey(*key), tamga.WithProductID(*productID))
 	if err != nil {
 		log.Fatalf("tamga.New: %v", err)
 	}
@@ -75,8 +68,11 @@ func main() {
 		LicenseID:   *licenseID,
 	}, nil)
 	if err != nil {
-		if errors.Is(err, tamga.ErrMachineOverLimit) {
-			log.Fatalf("activation rejected: over policy limit (code=%s); no machine is registered", meta.Code)
+		var rejected *tamga.ActivationRejectedError
+		if errors.As(err, &rejected) {
+			// Any verdict other than VALID — over a limit, SUSPENDED, EXPIRED,
+			// another product — lands here, and the machine was deleted again.
+			log.Fatalf("activation rejected (code=%s): %s; rollback error: %v", rejected.Code, rejected.Detail, rejected.RollbackErr)
 		}
 		log.Fatalf("ActivateMachine: %v", err)
 	}
@@ -121,23 +117,29 @@ func main() {
 		}
 	}
 
-	// Offline proof: a lighter-weight alternative to full checkout for
-	// periodic "prove this machine is still valid" pings. The caller must
-	// retain the exact dataset value passed here — a proof string carries
-	// no recoverable payload of its own, only a signature, so
-	// VerifyOfflineProof needs the same (accountID, machineID,
-	// fingerprint, dataset) tuple back to reconstruct what was signed.
-	dataset := map[string]any{"checked_at": time.Now().UTC().Format(time.RFC3339)}
-	_, proof, err := client.GenerateOfflineProof(ctx, machine.ID, dataset)
+	// Offline proof v2: a signed, time-bound statement that this machine is
+	// valid. The dataset carries a fresh verifier nonce so a captured proof
+	// cannot be replayed, and VerifyOfflineProofV2 insists on a maximum age.
+	dataset := map[string]any{"nonce": fmt.Sprintf("n-%d", time.Now().UnixNano())}
+	result, err := client.GenerateOfflineProofResult(ctx, machine.ID, dataset)
 	if err != nil {
-		log.Fatalf("GenerateOfflineProof: %v", err)
+		log.Fatalf("GenerateOfflineProofResult: %v", err)
 	}
-	fmt.Printf("generated offline proof: %s\n", proof)
+	if result.ProofV2 == nil {
+		log.Fatal("the server returned no proof_v2; it predates offline proofs v2")
+	}
+	fmt.Printf("generated offline proof: %s\n", *result.ProofV2)
 
 	// Verification works fully offline from this point on — no network
 	// access is used below.
-	if err := tamga.VerifyOfflineProof(rsaPub, *accountID, machine.ID, *fingerprint, dataset, proof); err != nil {
-		log.Fatalf("VerifyOfflineProof: %v", err)
+	if _, err := tamga.VerifyOfflineProofV2(*result.ProofV2, keys, tamga.ProofV2Expectation{
+		AccountID:   *accountID,
+		MachineID:   machine.ID,
+		Fingerprint: *fingerprint,
+		ProductID:   *productID,
+		Dataset:     dataset,
+	}, 10*time.Minute); err != nil {
+		log.Fatalf("VerifyOfflineProofV2: %v", err)
 	}
 	fmt.Println("offline proof verified successfully")
 }

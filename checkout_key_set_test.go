@@ -37,7 +37,7 @@ func keyedLicensePayloadJSON(kid string, exp int64) string {
 	if exp != 0 {
 		expField = fmt.Sprintf(`,"exp":%d`, exp)
 	}
-	return `{"data":{"id":"lic-id","type":"licenses","attributes":{"name":"Acme Corp","key":"lic-abc123",` +
+	return `{"data":{"id":"lic-id","type":"licenses","attributes":{"policy_id":"01936f3e-0000-7000-8000-00000000c001","product_id":"01936f3e-0000-7000-8000-00000000d001","name":"Acme Corp","key":"lic-abc123",` +
 		`"status":"ACTIVE","expiry":null,"suspended":false,"protected":false,"uses":0,"scheme":null,` +
 		`"encrypted":false,"strict":false,"floating":false,"max_machines":null,"max_uses":null,` +
 		`"max_users":null,"last_validated_at":null,"last_check_in_at":null,"last_check_out_at":null,` +
@@ -94,7 +94,7 @@ func licenseFileSignedBy(t *testing.T, signer rotatedKey, claimKid string, exp i
 	if err != nil {
 		t.Fatalf("ParseLicenseFile() error = %v", err)
 	}
-	file.Now = atEpoch()
+	file.Now = atIssue()
 	return file
 }
 
@@ -315,7 +315,7 @@ func TestLicenseFileVerifyWithKeySet_EncryptedFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseLicenseFile() error = %v", err)
 	}
-	file.Now = atEpoch()
+	file.Now = atIssue()
 	set := NewSigningKeySet([]SigningKey{signer.resource})
 
 	verified, err := file.VerifyWithKeySet(set, licenseKey)
@@ -382,7 +382,7 @@ func TestMachineFileVerifyWithKeySet_ServerFixturesVerifyThroughAKeySet(t *testi
 		}
 		t.Run(fx.Name, func(t *testing.T) {
 			file := fx.parse(t)
-			file.Now = atEpoch()
+			file.Now = atIssue()
 			licenseKey, fingerprint := fx.creds()
 
 			verified, err := file.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
@@ -412,7 +412,7 @@ func TestMachineFileVerifyWithKeySet_UnknownKidOnARealServerFile(t *testing.T) {
 		}
 		t.Run(fx.Name, func(t *testing.T) {
 			file := fx.parse(t)
-			file.Now = atEpoch()
+			file.Now = atIssue()
 			licenseKey, fingerprint := fx.creds()
 			// A key set that has not caught up with the account.
 			stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
@@ -452,7 +452,7 @@ func TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront(t *testi
 		checked++
 		t.Run(fx.Name, func(t *testing.T) {
 			file := fx.parse(t)
-			file.Now = atEpoch()
+			file.Now = atIssue()
 			licenseKey, fingerprint := fx.creds()
 			set := decoyKeySetAround(t, zeroKeyB64)
 
@@ -474,7 +474,7 @@ func TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront(t *testi
 }
 
 func TestMachineFileVerifyWithKeySet_RejectsJWTRS256BeforeAnythingElse(t *testing.T) {
-	file := &MachineFile{Alg: "base64+rsa-sha256+v2", Enc: "x", Sig: "x", Now: atEpoch()}
+	file := &MachineFile{Alg: "base64+rsa-sha256+v2", Enc: "x", Sig: "x", Now: atIssue()}
 	if _, err := file.VerifyWithKeySet(SchemeRSA2048JWTRS256, NewSigningKeySet(nil), "", ""); !errors.Is(err, ErrSchemeNotSupported) {
 		t.Errorf("error = %v, want ErrSchemeNotSupported", err)
 	}
@@ -483,7 +483,7 @@ func TestMachineFileVerifyWithKeySet_RejectsJWTRS256BeforeAnythingElse(t *testin
 func TestMachineFileVerifyWithKeySet_CrossChecksTheAlgSuffixAgainstScheme(t *testing.T) {
 	fx := ed25519ServerFixtures(t)[0]
 	file := fx.parse(t)
-	file.Now = atEpoch()
+	file.Now = atIssue()
 	// Claim an ECDSA scheme for a file whose alg says ed25519.
 	_, err := file.VerifyWithKeySet(SchemeECDSAP256Sign, decoyKeySetAround(t, fx.PublicKeyB64), "", "")
 	if err == nil || !strings.Contains(err.Error(), "alg suffix") {
@@ -523,14 +523,14 @@ func TestMachineFileVerifyWithKeySet_AgreesWithVerifyOnTheHappyPath(t *testing.T
 			licenseKey, fingerprint := fx.creds()
 
 			a := fx.parse(t)
-			a.Now = atEpoch()
+			a.Now = atIssue()
 			direct, err := a.Verify(SchemeEd25519Sign, fx.publicKey(t), licenseKey, fingerprint)
 			if err != nil {
 				t.Fatalf("Verify() error = %v", err)
 			}
 
 			b := fx.parse(t)
-			b.Now = atEpoch()
+			b.Now = atIssue()
 			viaSet, err := b.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
 			if err != nil {
 				t.Fatalf("VerifyWithKeySet() error = %v", err)
@@ -567,7 +567,7 @@ func TestLicenseFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(
 	garbageFile := func(signer rotatedKey) *LicenseFile {
 		enc := "!!!not-base64!!!"
 		sig := ed25519.Sign(signer.priv, []byte(enc))
-		return &LicenseFile{Alg: AlgBase64Ed25519, Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atEpoch()}
+		return &LicenseFile{Alg: AlgBase64Ed25519, Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
 	}
 
 	_, err := garbageFile(held).VerifyWithKeySet(set, "")
@@ -596,7 +596,7 @@ func TestMachineFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(
 	}
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
 	held := signingKeyResource(KeyID(pubB64), ed25519Algorithm, pubB64, nil)
-	file := &MachineFile{Alg: "base64+ed25519+v2", Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atEpoch()}
+	file := &MachineFile{Alg: "base64+ed25519+v2", Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
 
 	_, err := file.VerifyWithKeySet(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{held}), "", "")
 	if err == nil || errors.Is(err, ErrInvalidSignature) {

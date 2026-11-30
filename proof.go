@@ -234,6 +234,12 @@ func unescapeLineAndParagraphSeparators(in []byte) []byte {
 // Reuses internal/crypto/rsa.go's VerifyRSAPKCS1v15 — the same
 // implementation checkout_machine.go's RSA_2048_PKCS1_SIGN path uses, not
 // a second copy.
+//
+// Deprecated: a v1x0 proof binds nothing but the (account, machine,
+// fingerprint, dataset) tuple — no issue time, no license or product, no
+// suspended state — so a proof captured once verifies forever. Use
+// VerifyOfflineProofV2 with the proof_v2 that GenerateOfflineProofResult
+// returns.
 func VerifyOfflineProof(pub *rsa.PublicKey, accountID, machineID, fingerprint string, dataset map[string]any, proof string) error {
 	if pub == nil {
 		return fmt.Errorf("tamga: VerifyOfflineProof: pub must not be nil")

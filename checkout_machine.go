@@ -104,7 +104,7 @@ func (c *Client) CheckOutMachine(ctx context.Context, machineID string, opts Che
 
 func (c *Client) checkOutMachineGET(ctx context.Context, path string, opts CheckOutOptions) (*MachineFile, error) {
 	query := url.Values{}
-	query.Set("encrypt", strconv.FormatBool(opts.Encrypt))
+	query.Set("encrypt", strconv.FormatBool(c.effectiveEncrypt(opts)))
 	if opts.TTL != nil {
 		query.Set("ttl", strconv.Itoa(*opts.TTL))
 	}
@@ -116,7 +116,7 @@ func (c *Client) checkOutMachineGET(ctx context.Context, path string, opts Check
 }
 
 func (c *Client) checkOutMachinePOST(ctx context.Context, path string, opts CheckOutOptions) (*MachineFile, error) {
-	meta := map[string]any{"encrypt": opts.Encrypt}
+	meta := map[string]any{"encrypt": c.effectiveEncrypt(opts)}
 	if opts.TTL != nil {
 		meta["ttl"] = *opts.TTL
 	} else {
@@ -161,6 +161,9 @@ func ParseMachineFile(pemText string) (*MachineFile, error) {
 // MachinePayload is the {"data": Machine, "meta": <claims>} payload a
 // verified MachineFile decodes to.
 type MachinePayload struct {
+	// Raw is the verified, decrypted payload exactly as signed; see
+	// LicensePayload.Raw.
+	Raw json.RawMessage
 	// Claims are the signed meta claims the server binds into the signed
 	// bytes (check_out_machine.rs builds them from the same
 	// LicenseFileClaims type the license-file path uses). Verify has
@@ -187,11 +190,14 @@ type MachinePayload struct {
 // SchemeEd25519Sign, *rsa.PublicKey for SchemeRSA2048PKCS1Sign/
 // SchemeRSA2048PKCS1PSSSign, or *ecdsa.PublicKey for SchemeECDSAP256Sign.
 //
-// licenseKey/fingerprint are required only for an encrypted
+// licenseKey/fingerprint are required to decrypt an encrypted
 // (aes-256-gcm+...) file — both are needed to re-derive the HKDF key (see
-// internal/crypto/hkdf.go); pass "" for a plain file. Needing the
-// fingerprint is what binds a machine file to one machine: it cannot be
-// opened anywhere else, even with the license key.
+// internal/crypto/hkdf.go); pass "" for a plain file. For an encrypted file
+// the fingerprint binds it to one machine through the key: it cannot be
+// opened anywhere else, even with the license key. A PLAIN file has no such
+// key, so whenever fingerprint is non-empty it is compared with the signed
+// fingerprint and a mismatch is ErrFingerprintMismatch — without that a plain
+// .machine file would copy to any number of machines.
 //
 // A machine file carries the same signed meta claims as a license file —
 // check_out_machine.rs builds {"data": .., "meta": LicenseFileClaims} and
@@ -216,6 +222,22 @@ type MachinePayload struct {
 // signed with keys the server never publishes and never rotates, so this
 // method remains the only way to verify one — and the only one needed.
 func (f *MachineFile) Verify(scheme LicenseScheme, pub crypto.PublicKey, licenseKey, fingerprint string) (*MachinePayload, error) {
+	return f.VerifyWithOptions(scheme, pub, licenseKey, fingerprint)
+}
+
+// VerifyWithOptions is Verify with caller-chosen checks. Of the VerifyOption
+// set, WithRequireEncrypted, WithRequireExpiry, WithExpectedLicenseID,
+// WithExpectedPolicyIDs and WithClock apply to a machine file; the rest are
+// ignored.
+//
+// Always on: when fingerprint is non-empty it must equal the signed
+// fingerprint (ErrFingerprintMismatch) — an encrypted file is bound to its
+// machine by its key, a plain one only by this comparison — and an iat more
+// than 60 s ahead of the clock is ErrFileNotYetValid. A file that carries no
+// license_id/policy_id still verifies unless an expectation names one (then
+// ErrInvalidPayload): files minted before the server signed them have none.
+func (f *MachineFile) VerifyWithOptions(scheme LicenseScheme, pub crypto.PublicKey, licenseKey, fingerprint string, opts ...VerifyOption) (*MachinePayload, error) {
+	cfg := newVerifyConfig(opts)
 	if scheme == SchemeRSA2048JWTRS256 {
 		return nil, ErrSchemeNotSupported
 	}
@@ -272,12 +294,21 @@ func (f *MachineFile) Verify(scheme LicenseScheme, pub crypto.PublicKey, license
 	// cryptographic binding; a third encoding without that incompatibility
 	// would need the encrypted/plain bit moved inside the signed meta
 	// claims server-side to stay safe.
+	return f.finishVerify(encPrefix, licenseKey, fingerprint, cfg)
+}
+
+// finishVerify runs every step after a passed signature; shared by both entry
+// points so they cannot disagree about what a verified machine file must
+// satisfy.
+func (f *MachineFile) finishVerify(encPrefix, licenseKey, fingerprint string, cfg verifyConfig) (*MachinePayload, error) {
+	if cfg.requireEncrypted && encPrefix != "aes-256-gcm" {
+		return nil, fmt.Errorf("tamga: the machine file is not encrypted (alg %q): %w", f.Alg, ErrEncryptionRequired)
+	}
 	plaintext, err := f.decodePlaintext(encPrefix, licenseKey, fingerprint)
 	if err != nil {
 		return nil, err
 	}
-
-	return f.payloadFrom(plaintext)
+	return f.payloadFrom(plaintext, fingerprint, cfg)
 }
 
 // decodePlaintext decodes (and, for the aes-256-gcm prefix, decrypts) enc
@@ -322,10 +353,10 @@ func (f *MachineFile) decodePlaintext(encPrefix, licenseKey, fingerprint string)
 	}
 }
 
-// payloadFrom parses the decoded payload and enforces the signed claims.
-// Only ever reached with plaintext whose signature has already been
-// verified.
-func (f *MachineFile) payloadFrom(plaintext []byte) (*MachinePayload, error) {
+// payloadFrom parses the decoded payload and enforces the signed claims and
+// the caller's options. Only ever reached with plaintext whose signature has
+// already been verified.
+func (f *MachineFile) payloadFrom(plaintext []byte, fingerprint string, cfg verifyConfig) (*MachinePayload, error) {
 	var payload dataPayload[Machine]
 	if err := json.Unmarshal(plaintext, &payload); err != nil {
 		return nil, fmt.Errorf("tamga: invalid JSON in decoded machine file payload: %w", err)
@@ -339,18 +370,47 @@ func (f *MachineFile) payloadFrom(plaintext []byte) (*MachinePayload, error) {
 		return nil, ErrMissingClaims
 	}
 
-	// The signature proves the file is authentic. It does not prove it is
-	// still valid — that is this check. exp is optional server-side
-	// (check_out_machine.rs sets it to ttl.map(..)), so a file checked out
-	// with no ttl has no exp and never expires; that absence is legitimate
-	// and is not an error.
-	if payload.Meta.ExpiresAt != 0 {
-		if f.now()-clockSkewToleranceSeconds > payload.Meta.ExpiresAt {
-			return nil, &ExpiredError{ExpiresAt: payload.Meta.ExpiresAt}
+	attrs := payload.Data.Attributes
+	// TODO-MACH-IDS (contract revision 2026-12-01): license_id/policy_id are
+	// required only here — the pair helper, or an expectation that names one.
+	// Once the server-produced fixtures carry them, require them on every
+	// verified machine file; the contract's revision log will announce it.
+	if cfg.requireIDs || cfg.expectedLicenseID != "" || len(cfg.expectedPolicyIDs) > 0 {
+		if attrs.LicenseID == "" || attrs.PolicyID == "" {
+			return nil, fmt.Errorf("%w: the machine file carries no license_id/policy_id to check", ErrInvalidPayload)
 		}
 	}
 
-	return &MachinePayload{Data: payload.Data, Claims: *payload.Meta}, nil
+	// A plain file is not bound to a machine by its key; compare.
+	if fingerprint != "" && !constantTimeEqual(attrs.Fingerprint, fingerprint) {
+		return nil, ErrFingerprintMismatch
+	}
+
+	result := &MachinePayload{Raw: append(json.RawMessage(nil), plaintext...), Data: payload.Data, Claims: *payload.Meta}
+	now := cfg.now(f.now)
+
+	// The signature proves the file is authentic. It does not prove it is
+	// still valid — that is this check. exp is optional server-side
+	// (check_out_machine.rs sets it to ttl.map(..)), so a file checked out
+	// with no ttl has no exp and never expires unless WithRequireExpiry says
+	// the caller will not accept that.
+	if result.Claims.ExpiresAt != 0 && now-clockSkewToleranceSeconds > result.Claims.ExpiresAt {
+		return nil, &ExpiredError{ExpiresAt: result.Claims.ExpiresAt, Machine: result}
+	}
+	if result.Claims.IssuedAt > now+clockSkewToleranceSeconds {
+		return nil, ErrFileNotYetValid
+	}
+	if cfg.requireExpiry && result.Claims.ExpiresAt == 0 {
+		return nil, ErrExpiryRequired
+	}
+
+	if cfg.expectedLicenseID != "" && !constantTimeEqual(attrs.LicenseID, cfg.expectedLicenseID) {
+		return nil, ErrLicenseMismatch
+	}
+	if !policyAllowed(cfg.expectedPolicyIDs, attrs.PolicyID) {
+		return nil, ErrPolicyMismatch
+	}
+	return result, nil
 }
 
 // now returns the current Unix timestamp, or the injected one — same

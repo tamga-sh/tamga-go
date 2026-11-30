@@ -281,7 +281,7 @@ func (c *Client) DownloadArtifact(ctx context.Context, artifactID string, opts D
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("tamga: request failed: %w", err)
+		return nil, fmt.Errorf("tamga: request failed: %w", redactURLError(err))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Storage answers its own error format, not JSON:API, so mapError

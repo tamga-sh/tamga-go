@@ -17,9 +17,45 @@ import (
 
 // CheckOutOptions configures CheckOutLicense and CheckOutMachine.
 type CheckOutOptions struct {
-	TTL     *int
+	// TTL is the requested lifetime in seconds. The server caps the file's
+	// exp at the license's own expiry, but a perpetual license checked out
+	// without a TTL yields a file that never expires — pass a TTL (and verify
+	// with WithRequireExpiry) when the offline period must be bounded.
+	TTL *int
+	// Encrypt requests an AES-256-GCM encrypted file.
 	Encrypt bool
 	UsePOST bool
+	// AllowPlain lets a client authenticated with a license key ask for a
+	// plain file. Without it such a client always requests an encrypted one:
+	// the server answers 422 ENCRYPTION_REQUIRED (ErrEncryptionRequired) to a
+	// plain request from a license key anyway, and a plain file can be copied
+	// to any machine. It has no effect for other credentials, whose default
+	// stays Encrypt as given.
+	AllowPlain bool
+}
+
+// effectiveEncrypt is the encrypt flag actually sent. Encrypt always wins; a
+// license-key credential encrypts by default unless AllowPlain says otherwise.
+func (c *Client) effectiveEncrypt(opts CheckOutOptions) bool {
+	if opts.Encrypt {
+		return true
+	}
+	return !opts.AllowPlain && usesLicenseKey(c.auth)
+}
+
+// usesLicenseKey reports whether auth presents a license key (the License
+// scheme, or Basic's license:<key> form) rather than a vendor token.
+func usesLicenseKey(auth AuthTransport) bool {
+	switch a := auth.(type) {
+	case LicenseKeyAuth, *LicenseKeyAuth:
+		return true
+	case BasicAuth:
+		return strings.HasPrefix(a.userPass, "license:")
+	case *BasicAuth:
+		return a != nil && strings.HasPrefix(a.userPass, "license:")
+	default:
+		return false
+	}
 }
 
 // LicenseFile is a parsed .lic checkout certificate: the {Enc, Sig, Alg}
@@ -147,7 +183,7 @@ func (c *Client) CheckOutLicense(ctx context.Context, licenseID string, opts Che
 
 func (c *Client) checkOutLicenseGET(ctx context.Context, path string, opts CheckOutOptions) (*LicenseFile, error) {
 	query := url.Values{}
-	query.Set("encrypt", strconv.FormatBool(opts.Encrypt))
+	query.Set("encrypt", strconv.FormatBool(c.effectiveEncrypt(opts)))
 	if opts.TTL != nil {
 		query.Set("ttl", strconv.Itoa(*opts.TTL))
 	}
@@ -159,7 +195,7 @@ func (c *Client) checkOutLicenseGET(ctx context.Context, path string, opts Check
 }
 
 func (c *Client) checkOutLicensePOST(ctx context.Context, path string, opts CheckOutOptions) (*LicenseFile, error) {
-	meta := map[string]any{"encrypt": opts.Encrypt}
+	meta := map[string]any{"encrypt": c.effectiveEncrypt(opts)}
 	if opts.TTL != nil {
 		meta["ttl"] = *opts.TTL
 	} else {
@@ -219,6 +255,10 @@ func stripPEM(pem, header, footer string) (string, error) {
 // LicensePayload is the {"data": License} payload a verified LicenseFile
 // decodes to.
 type LicensePayload struct {
+	// Raw is the verified, decrypted payload exactly as signed. Keep it if
+	// you need a field this SDK does not model yet: a future signed field
+	// is never lost, only unparsed.
+	Raw    json.RawMessage
 	Claims LicenseFileClaims
 	Data   License
 }
@@ -260,6 +300,26 @@ type LicensePayload struct {
 // ErrInvalidSignature. And a decryption failure after a good signature is
 // ErrDecryptionFailed — the wrong license key — not ErrInvalidSignature.
 func (f *LicenseFile) Verify(pub ed25519.PublicKey, licenseKey string) (*LicensePayload, error) {
+	return f.VerifyWithOptions(pub, licenseKey)
+}
+
+// VerifyWithOptions is Verify with caller-chosen checks (see VerifyOption).
+// The order is fixed and fail-closed: signature, encryption requirement,
+// decrypt/decode, payload shape, license-key comparison, product/policy,
+// exp/iat, license state, entitlements. Failures up to and including the
+// product/policy check never expose the verified license or claims; the
+// file-exp, LICENSE_EXPIRED and LICENSE_SUSPENDED errors, which do carry them,
+// are raised only after that check passed — an expired file of another product
+// is ErrProductMismatch, not an expiry.
+//
+// Checks that are always on, whatever the options: a plain file whose signed
+// key differs from licenseKey is ErrLicenseKeyMismatch; an iat more than 60 s
+// ahead of the clock is ErrFileNotYetValid; a payload without policy_id and
+// product_id is ErrInvalidPayload. By default a suspended or expired license
+// is also refused (WithEnforceLicenseState).
+func (f *LicenseFile) VerifyWithOptions(pub ed25519.PublicKey, licenseKey string, opts ...VerifyOption) (*LicensePayload, error) {
+	cfg := newVerifyConfig(opts)
+
 	// Step 0: the format gate, before any key or signature work. See
 	// validateLicenseFileAlg.
 	if err := validateLicenseFileAlg(f.Alg); err != nil {
@@ -278,13 +338,21 @@ func (f *LicenseFile) Verify(pub ed25519.PublicKey, licenseKey string) (*License
 		return nil, ErrInvalidSignature
 	}
 
-	// Step 2: only now, after the signature has passed, decode enc.
+	return f.finishVerify(licenseKey, cfg)
+}
+
+// finishVerify runs every step after a passed signature: the encryption
+// requirement, decode/decrypt and the payload checks. Shared by both entry
+// points so they cannot disagree about what a verified file must satisfy.
+func (f *LicenseFile) finishVerify(licenseKey string, cfg verifyConfig) (*LicensePayload, error) {
+	if cfg.requireEncrypted && f.Alg != AlgAES256GCMEd25519 {
+		return nil, fmt.Errorf("tamga: the license file is not encrypted (alg %q): %w", f.Alg, ErrEncryptionRequired)
+	}
 	plaintext, err := f.decodePlaintext(licenseKey)
 	if err != nil {
 		return nil, err
 	}
-
-	return f.payloadFrom(plaintext)
+	return f.payloadFrom(plaintext, licenseKey, cfg)
 }
 
 // decodePlaintext performs step 2 of the pipeline — base64-decoding enc and,
@@ -332,10 +400,12 @@ func (f *LicenseFile) decodePlaintext(licenseKey string) ([]byte, error) {
 	}
 }
 
-// payloadFrom performs step 3 — parsing the decoded payload and enforcing
-// the signed claims. Only ever reached with plaintext whose signature has
-// already been verified.
-func (f *LicenseFile) payloadFrom(plaintext []byte) (*LicensePayload, error) {
+// payloadFrom performs the post-signature checks — parsing the decoded
+// payload and enforcing the signed claims and the caller's options, in the
+// contract's fixed order: shape, plain-key compare, product/policy, exp/iat,
+// license state, entitlements. Only ever reached with plaintext whose
+// signature has already been verified.
+func (f *LicenseFile) payloadFrom(plaintext []byte, licenseKey string, cfg verifyConfig) (*LicensePayload, error) {
 	var payload dataPayload[License]
 	if err := json.Unmarshal(plaintext, &payload); err != nil {
 		return nil, fmt.Errorf("tamga: invalid JSON in decoded license file payload: %w", err)
@@ -347,16 +417,78 @@ func (f *LicenseFile) payloadFrom(plaintext []byte) (*LicensePayload, error) {
 		return nil, ErrMissingClaims
 	}
 
+	attrs := payload.Data.Attributes
+	if attrs.PolicyID == "" || attrs.ProductID == "" {
+		return nil, fmt.Errorf("%w: a signed license file always carries policy_id and product_id", ErrInvalidPayload)
+	}
+
+	// A plain file does not bind itself to the license key the way an
+	// encrypted one does (decryption fails under another key), so compare.
+	if f.Alg == AlgBase64Ed25519 && licenseKey != "" && attrs.Key != nil && !constantTimeEqual(*attrs.Key, licenseKey) {
+		return nil, ErrLicenseKeyMismatch
+	}
+
+	// Steps 1-6 end here: nothing before this point returns the verified
+	// license or claims, so a file of another product or policy is refused
+	// without ever reaching a grace-period handler.
+	if cfg.expectedProductID != "" && !constantTimeEqual(attrs.ProductID, cfg.expectedProductID) {
+		return nil, ErrProductMismatch
+	}
+	if !policyAllowed(cfg.expectedPolicyIDs, attrs.PolicyID) {
+		return nil, ErrPolicyMismatch
+	}
+
+	result := &LicensePayload{Raw: append(json.RawMessage(nil), plaintext...), Data: payload.Data, Claims: *payload.Meta}
+	now := cfg.now(f.now)
+
 	// The signature proves the file is authentic. It does not prove it is still
 	// valid — that is this check, and skipping it is what made v1 files
 	// permanent.
-	if payload.Meta.ExpiresAt != 0 {
-		if f.now()-clockSkewToleranceSeconds > payload.Meta.ExpiresAt {
-			return nil, &ExpiredError{ExpiresAt: payload.Meta.ExpiresAt}
+	if result.Claims.ExpiresAt != 0 && now-clockSkewToleranceSeconds > result.Claims.ExpiresAt {
+		return nil, &ExpiredError{ExpiresAt: result.Claims.ExpiresAt, License: result}
+	}
+	// A file issued "in the future" means the local clock was wound back.
+	if result.Claims.IssuedAt > now+clockSkewToleranceSeconds {
+		return nil, ErrFileNotYetValid
+	}
+	if cfg.requireExpiry && result.Claims.ExpiresAt == 0 {
+		return nil, ErrExpiryRequired
+	}
+
+	if !cfg.skipStateCheck {
+		if err := checkLicenseState(result, now); err != nil {
+			return nil, err
 		}
 	}
 
-	return &LicensePayload{Data: payload.Data, Claims: *payload.Meta}, nil
+	if len(cfg.requiredEntitlements) > 0 {
+		if err := missingEntitlementsError(cfg.requiredEntitlements, attrs.Entitlements); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// checkLicenseState refuses a suspended license and one whose own expiry
+// passed more than clockSkewToleranceSeconds ago. Both errors carry the
+// verified payload so an application with a grace period can still read the
+// signed limits.
+func checkLicenseState(result *LicensePayload, now int64) error {
+	attrs := result.Data.Attributes
+	if attrs.Suspended {
+		return &LicenseSuspendedError{Payload: result}
+	}
+	if attrs.Expiry == nil {
+		return nil
+	}
+	expiry, err := time.Parse(time.RFC3339, *attrs.Expiry)
+	if err != nil {
+		return fmt.Errorf("%w: license expiry %q is not RFC 3339", ErrInvalidPayload, *attrs.Expiry)
+	}
+	if expiry.Unix()+clockSkewToleranceSeconds < now {
+		return &LicenseExpiredError{Payload: result, Expiry: *attrs.Expiry}
+	}
+	return nil
 }
 
 // now returns the current Unix timestamp, or the injected one.
@@ -389,6 +521,13 @@ var ErrMissingClaims = errors.New("tamga: checkout file payload is missing the s
 // either warns the user about tampering when their trial merely ended, or
 // treats a forgery as a renewal prompt.
 type ExpiredError struct {
+	// License is the verified payload of an expired license file, nil for a
+	// machine file. The signature passed, so it is trustworthy: an app with
+	// a grace period can keep reading the signed limits.
+	License *LicensePayload
+	// Machine is the verified payload of an expired machine file, nil for a
+	// license file.
+	Machine *MachinePayload
 	// ExpiresAt is the exp claim, seconds since the Unix epoch.
 	ExpiresAt int64
 }

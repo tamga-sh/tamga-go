@@ -116,3 +116,11 @@ type ValidationMeta struct {
 	Code   ValidationCode `json:"code"`
 	Valid  bool           `json:"valid"`
 }
+
+// IsValid reports whether the verdict is an unqualified success: valid=true
+// AND code VALID. Check it (or Valid and Code yourself) before trusting a
+// license — the validate calls return a nil error for every verdict,
+// including SUSPENDED, EXPIRED and the scope mismatches.
+func (m *ValidationMeta) IsValid() bool {
+	return m != nil && m.Valid && m.Code == ValidationCodeValid
+}

@@ -30,13 +30,29 @@ type Client struct {
 	auth         AuthTransport
 	httpClient   *http.Client
 	entCache     *entitlementCache
+	signing      *responseSigning
+	nonceSource  func() string
 	accountID    string
 	baseURL      string
 	apiVersion   string
 	otp          string
+	productID    string
 	maxRetries   int
 	entCacheOnce sync.Once
 }
+
+// String implements fmt.Stringer. The Client holds credentials (the auth
+// transport, the OTP), so the default struct formatting is replaced with
+// the non-secret configuration only.
+func (c *Client) String() string {
+	if c == nil {
+		return "<nil *tamga.Client>"
+	}
+	return fmt.Sprintf("tamga.Client{accountID: %q, baseURL: %q, apiVersion: %q, credentials: ***}", c.accountID, c.baseURL, c.apiVersion)
+}
+
+// GoString implements fmt.GoStringer; see String.
+func (c *Client) GoString() string { return c.String() }
 
 // Option configures a Client constructed via New.
 type Option func(*Client)
@@ -92,6 +108,24 @@ func WithOTP(code string) Option {
 	return func(c *Client) { c.otp = code }
 }
 
+// WithProductID pins the client to one product. Every scoped validation
+// (ValidateByKey, ValidateByID, and so ActivateMachine) then carries
+// scope.product = id unless the caller's own Scope names a product, and the
+// client re-checks the reply's product_id itself, failing closed: a license of
+// another product — or a reply that does not show its product at all — comes
+// back valid=false with PRODUCT_SCOPE_MISMATCH whatever the server said, which
+// keeps validate-key product-safe against an older server that silently drops
+// the scope.
+//
+// QuickValidate cannot carry a scope and its flat reply names no product, so
+// the pin does NOT apply to it: a pinned client must call ValidateByID instead.
+//
+// An account has ONE signing key set for all its products, so a client that
+// serves one product should always set this.
+func WithProductID(id string) Option {
+	return func(c *Client) { c.productID = id }
+}
+
 // WithLicenseKey configures the LicenseKeyAuth transport
 // (Authorization: License <key>) — the primary transport for embedded/
 // client SDKs and this SDK's own default authentication path. Equivalent
@@ -135,6 +169,9 @@ func New(accountID string, opts ...Option) (*Client, error) {
 	}
 	if c.auth == nil {
 		return nil, fmt.Errorf("tamga: an auth transport is required — pass WithLicenseKey or WithAuth")
+	}
+	if c.signing != nil && c.signing.keys.Len() == 0 {
+		return nil, fmt.Errorf("tamga: WithResponseSigning needs a non-empty Ed25519 key set")
 	}
 	return c, nil
 }
@@ -261,7 +298,7 @@ func (c *Client) doWith(hc *http.Client, req *http.Request) (*http.Response, err
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("tamga: request failed: %w", err)
+			return nil, fmt.Errorf("tamga: request failed: %w", redactURLError(err))
 		}
 
 		if resp.StatusCode != http.StatusTooManyRequests || !retryable || attempt >= c.maxRetries {
@@ -500,31 +537,6 @@ func decodeJSONAPIWithMeta[T any, M any](ctx context.Context, c *Client, method,
 		return zeroT, zeroM, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return env.Data, env.Meta, nil
-}
-
-// decodeFlat sends a request expecting a flat (non-enveloped) JSON body —
-// used only by QuickValidate today, which returns plain application/json
-// with no "data" key (the Tamga API protocol specification §1's documented
-// special case).
-func decodeFlat[T any](ctx context.Context, c *Client, method, path string) (T, error) {
-	var zero T
-	req, err := c.newRequest(ctx, method, path, nil)
-	if err != nil {
-		return zero, err
-	}
-	resp, err := c.do(req)
-	if err != nil {
-		return zero, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return zero, mapError(resp)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var out T
-	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &out); err != nil {
-		return zero, fmt.Errorf("tamga: decode response body: %w", err)
-	}
-	return out, nil
 }
 
 // doNoContent sends a request expecting an empty/no-content success body

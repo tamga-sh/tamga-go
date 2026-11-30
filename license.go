@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 )
 
 // License is the `licenses` JSON:API resource (Tamga API protocol
@@ -25,6 +26,28 @@ type License struct {
 
 // LicenseAttributes is the attribute bag of a License resource.
 type LicenseAttributes struct {
+	// PolicyID and ProductID are always present in a signed .lic payload and
+	// in an online validate response. An empty string means the server did
+	// not send them (an older server on a route that omits them).
+	PolicyID  string `json:"policy_id"`
+	ProductID string `json:"product_id"`
+	// OwnerID, GroupID and EnvironmentID are the optional relationships.
+	OwnerID       *string `json:"owner_id"`
+	GroupID       *string `json:"group_id"`
+	EnvironmentID *string `json:"environment_id"`
+	// MaxCores, MaxMemory (megabytes), MaxDisk (megabytes) and MaxProcesses
+	// are the policy-derived limits; nil means unlimited, as with MaxMachines.
+	MaxCores     *int64 `json:"max_cores"`
+	MaxMemory    *int64 `json:"max_memory"`
+	MaxDisk      *int64 `json:"max_disk"`
+	MaxProcesses *int64 `json:"max_processes"`
+	// Entitlements are the entitlement codes, sorted ascending, signed into a
+	// checkout payload. nil means the field was absent (an ordinary license
+	// response, or a file from a server that predates it) — NOT "no
+	// entitlements"; an empty non-nil slice means the license holds none.
+	// Gate features on this field or on Metadata, never on a JSON:API
+	// `included` block, which is not covered by the signature.
+	Entitlements    []string        `json:"entitlements"`
 	MaxMachines     *int32          `json:"max_machines"`
 	Key             *string         `json:"key"`
 	LastCheckInAt   *string         `json:"last_check_in_at"`
@@ -45,6 +68,21 @@ type LicenseAttributes struct {
 	Encrypted       bool            `json:"encrypted"`
 	Suspended       bool            `json:"suspended"`
 }
+
+// String implements fmt.Stringer with the license key redacted, so printing a
+// License (log.Printf("%+v", lic)) cannot leak it. JSON encoding is left
+// untouched: a License round-trips through json.Marshal unchanged.
+func (a LicenseAttributes) String() string {
+	type plain LicenseAttributes // drops the methods, so Sprintf cannot recurse
+	if a.Key != nil {
+		masked := "***"
+		a.Key = &masked
+	}
+	return fmt.Sprintf("%+v", plain(a))
+}
+
+// GoString implements fmt.GoStringer; see String.
+func (a LicenseAttributes) GoString() string { return a.String() }
 
 // Scope constrains ValidateByID, sent as meta.scope in the request body.
 // Every field is optional — nil/omitted means "no constraint, skip this
@@ -123,19 +161,77 @@ func (s Scope) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// ValidateByKey validates a license by its raw key.
+// ValidateByKey validates a license by its raw key, with no scope other than
+// the client's product pin (WithProductID). It is ValidateByKeyWithScope with
+// a nil scope; prefer that and assert a product.
 // POST /v1/accounts/{account_id}/licenses/actions/validate-key.
-// No scope support on this endpoint — use ValidateByID for scoped
-// validation.
+//
+// ⚠️ A nil error does not mean the license is valid: check meta.IsValid().
 func (c *Client) ValidateByKey(ctx context.Context, key string) (*License, *ValidationMeta, error) {
+	return c.ValidateByKeyWithScope(ctx, key, nil)
+}
+
+// ValidateByKeyWithScope validates a license by its raw key under a Scope,
+// sent as the top-level "scope" member of the flat body. The scope takes the
+// same members as ValidateByID's. Always pass Scope.Product (or set
+// WithProductID): the key alone is valid for whichever product issued it.
+//
+// An older server drops the scope silently; the client therefore also
+// compares the reply's product_id and policy_id against the effective scope
+// and reports PRODUCT_SCOPE_MISMATCH / POLICY_SCOPE_MISMATCH itself.
+//
+// ⚠️ A nil error does not mean the license is valid: check meta.IsValid().
+func (c *Client) ValidateByKeyWithScope(ctx context.Context, key string, scope *Scope) (*License, *ValidationMeta, error) {
+	effective := c.effectiveScope(scope)
 	body := map[string]any{"key": key}
-	license, meta, err := decodeJSONAPIWithMeta[License, ValidationMeta](
-		ctx, c, "POST", "/licenses/actions/validate-key", body,
-	)
+	if effective != nil {
+		body["scope"] = effective
+	}
+	license, meta, err := decodeValidation[License, ValidationMeta](ctx, c, "POST", "/licenses/actions/validate-key", body)
 	if err != nil {
 		return nil, nil, err
 	}
+	assertScope(effective, &license, &meta)
 	return &license, &meta, nil
+}
+
+// effectiveScope merges the client's product pin into scope without mutating
+// the caller's value. An explicit Scope.Product wins over the pin.
+func (c *Client) effectiveScope(scope *Scope) *Scope {
+	if c.productID == "" {
+		return scope
+	}
+	merged := Scope{}
+	if scope != nil {
+		merged = *scope
+	}
+	if merged.Product == nil {
+		pin := c.productID
+		merged.Product = &pin
+	}
+	return &merged
+}
+
+// assertScope is the client-side defence in depth behind the scope, and it
+// fails CLOSED: when the scope names a product (or policy) and the reply's
+// license resource carries a different one — or none at all — the verdict
+// becomes valid=false with PRODUCT_SCOPE_MISMATCH (POLICY_SCOPE_MISMATCH),
+// whatever code the server reported. A reply that cannot show it belongs to the
+// requested product is not trusted to. Only 2xx replies get here; a non-2xx
+// reply is the usual typed error and is never relabelled.
+func assertScope(scope *Scope, license *License, meta *ValidationMeta) {
+	if scope == nil {
+		return
+	}
+	attrs := license.Attributes
+	switch {
+	case scope.Product != nil && !strings.EqualFold(attrs.ProductID, *scope.Product):
+		meta.Valid, meta.Code = false, ValidationCodeProductScopeMismatch
+		meta.Detail = "the license is not shown to belong to the requested product"
+	case scope.Policy != nil && !strings.EqualFold(attrs.PolicyID, *scope.Policy):
+		meta.Valid, meta.Code = false, ValidationCodePolicyScopeMismatch
+		meta.Detail = "the license is not shown to belong to the requested policy"
+	}
 }
 
 // ValidateByIDOptions configures ValidateByID.
@@ -155,24 +251,36 @@ type ValidateByIDOptions struct {
 // `{"meta":{"skip_touch":false}}` (Scope entirely omitted).
 func (c *Client) ValidateByID(ctx context.Context, licenseID string, opts *ValidateByIDOptions) (*License, *ValidationMeta, error) {
 	meta := map[string]any{"skip_touch": false}
+	var callerScope *Scope
 	if opts != nil {
 		meta["skip_touch"] = opts.SkipTouch
-		if opts.Scope != nil {
-			meta["scope"] = opts.Scope
-		}
+		callerScope = opts.Scope
+	}
+	effective := c.effectiveScope(callerScope)
+	if effective != nil {
+		meta["scope"] = effective
 	}
 	body := map[string]any{"meta": meta}
 	path := fmt.Sprintf("/licenses/%s/actions/validate", escapePathSegment(licenseID))
-	license, validationMeta, err := decodeJSONAPIWithMeta[License, ValidationMeta](ctx, c, "POST", path, body)
+	license, validationMeta, err := decodeValidation[License, ValidationMeta](ctx, c, "POST", path, body)
 	if err != nil {
 		return nil, nil, err
 	}
+	assertScope(effective, &license, &validationMeta)
 	return &license, &validationMeta, nil
 }
 
 // QuickValidate validates a license by ID and returns only the outcome
 // (no license resource) — cheaper than ValidateByID when the caller only
 // needs the result. GET /v1/accounts/{account_id}/licenses/{license_id}/actions/validate.
+//
+// ⚠️ NOT PRODUCT-BOUND. The reply is flat — no license resource, so no
+// product_id or policy_id — and GET quick-validate takes no scope. WithProductID
+// and every client-side scope assertion therefore CANNOT apply to it: a key of
+// another product comes back as an ordinary valid verdict. A client with a
+// product pin, or any explicit Scope, must call ValidateByID (the scoped POST)
+// instead; this method does not refuse a pinned client, so that choice is
+// yours.
 //
 // Unlike every other endpoint in this package, the response is plain
 // application/json with a flat {ts, valid, detail, code} body — no "data"
@@ -195,7 +303,7 @@ func (c *Client) ValidateByID(ctx context.Context, licenseID string, opts *Valid
 // route has no Origin branch at all.
 func (c *Client) QuickValidate(ctx context.Context, licenseID string) (*ValidationMeta, error) {
 	path := fmt.Sprintf("/licenses/%s/actions/validate", escapePathSegment(licenseID))
-	meta, err := decodeFlat[ValidationMeta](ctx, c, "GET", path)
+	meta, err := decodeValidationFlat[ValidationMeta](ctx, c, "GET", path)
 	if err != nil {
 		return nil, err
 	}

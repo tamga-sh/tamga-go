@@ -5,6 +5,10 @@ import (
 	"net/http"
 )
 
+// The auth types below are plain structs, so without their String/GoString
+// methods a stray log line such as log.Printf("%+v", client) would print the
+// license key or token verbatim; each method renders the credential as ***.
+
 // AuthTransport applies one authentication scheme to an outgoing request —
 // either a header or a query parameter, matching the server's try-order
 // documented in the Tamga API protocol specification §1:
@@ -39,6 +43,12 @@ func (a BearerAuth) Apply(req *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 }
 
+// String implements fmt.Stringer without exposing the credential.
+func (a BearerAuth) String() string { return "tamga.BearerAuth{Token: ***}" }
+
+// GoString implements fmt.GoStringer without exposing the credential.
+func (a BearerAuth) GoString() string { return a.String() }
+
 // BasicAuth sends Authorization: Basic <base64(user:pass)>, in one of the
 // three sub-forms the server accepts. Construct via NewBasicAuthEmailPassword,
 // NewBasicAuthToken, or NewBasicAuthLicenseKey — the zero value has no
@@ -68,6 +78,12 @@ func (a BasicAuth) Apply(req *http.Request) {
 	encoded := base64.StdEncoding.EncodeToString([]byte(a.userPass))
 	req.Header.Set("Authorization", "Basic "+encoded)
 }
+
+// String implements fmt.Stringer without exposing the credential.
+func (a BasicAuth) String() string { return "tamga.BasicAuth{credentials: ***}" }
+
+// GoString implements fmt.GoStringer without exposing the credential.
+func (a BasicAuth) GoString() string { return a.String() }
 
 // LicenseKeyAuth sends Authorization: License <key> — the primary
 // transport for embedded/client SDKs validating against a raw license key,
@@ -101,6 +117,12 @@ func (a LicenseKeyAuth) Apply(req *http.Request) {
 	req.Header.Set("Authorization", "License "+a.Key)
 }
 
+// String implements fmt.Stringer without exposing the credential.
+func (a LicenseKeyAuth) String() string { return "tamga.LicenseKeyAuth{Key: ***}" }
+
+// GoString implements fmt.GoStringer without exposing the credential.
+func (a LicenseKeyAuth) GoString() string { return a.String() }
+
 // SessionCookieAuth sends Cookie: Tamga-Session=<uuid>. Implemented for
 // completeness only: this transport is browser/portal-only, requires a
 // matching Origin header the server checks against, and is not relevant to
@@ -120,6 +142,12 @@ func (a SessionCookieAuth) Apply(req *http.Request) {
 	req.AddCookie(&http.Cookie{Name: "Tamga-Session", Value: a.SessionID}) //nolint:gosec // G124 is response-cookie-only; see comment above
 }
 
+// String implements fmt.Stringer without exposing the credential.
+func (a SessionCookieAuth) String() string { return "tamga.SessionCookieAuth{SessionID: ***}" }
+
+// GoString implements fmt.GoStringer without exposing the credential.
+func (a SessionCookieAuth) GoString() string { return a.String() }
+
 // QueryParamAuth sends the token as a `?token=` query parameter (the
 // server also accepts `?auth=` as a synonym; this transport sends `token`
 // since it mirrors the `Bearer <token>` semantics of the transport it
@@ -134,6 +162,12 @@ func (a QueryParamAuth) Apply(req *http.Request) {
 	q.Set("token", a.Token)
 	req.URL.RawQuery = q.Encode()
 }
+
+// String implements fmt.Stringer without exposing the credential.
+func (a QueryParamAuth) String() string { return "tamga.QueryParamAuth{Token: ***}" }
+
+// GoString implements fmt.GoStringer without exposing the credential.
+func (a QueryParamAuth) GoString() string { return a.String() }
 
 // DefaultAPIVersion is the Tamga-Version header value this SDK sends
 // unless overridden via WithAPIVersion. The server's own default is "1.8"

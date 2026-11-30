@@ -43,25 +43,51 @@ func main() {
 		log.Fatal(err)
 	}
 
-	license, meta, err := client.ValidateByKey(context.Background(), "YOUR-LICENSE-KEY")
+	// A license key is valid for whichever product issued it: always name yours.
+	productID := "YOUR-PRODUCT-UUID"
+	license, meta, err := client.ValidateByKeyWithScope(context.Background(), "YOUR-LICENSE-KEY",
+		&tamga.Scope{Product: &productID})
 	if err != nil {
 		log.Fatal(err)
+	}
+	// A nil error is NOT a valid license — the verdict is in meta.
+	if !meta.IsValid() {
+		log.Fatalf("license not valid: %s (%s)", meta.Code, meta.Detail)
 	}
 
 	fmt.Printf("valid=%v code=%s license=%s\n", meta.Valid, meta.Code, license.ID)
 }
 ```
 
+Better still, pin the whole client to the product once with `tamga.WithProductID(productID)`:
+every scoped validation then carries `scope.product`, and the client re-checks the reply's
+`product_id` itself — failing **closed**: a reply for another product, or one that does not show
+its product at all, is `valid=false` with `PRODUCT_SCOPE_MISMATCH` (likewise `POLICY_SCOPE_MISMATCH`
+for a policy scope). A server that silently drops the scope therefore cannot pass another
+product's license.
+
+> **`QuickValidate` is not product-bound.** GET quick-validate takes no scope and replies with a
+> flat `{ts, valid, detail, code}` that names no product, so neither the pin nor the scope
+> assertion can apply to it. A pinned client, or any caller with a scope, must use `ValidateByID`.
+> The SDK does not refuse the call — that is your choice to make.
+
 Activating a machine is `ActivateMachine`, which creates the machine and then validates the
-license, deleting the machine again if activation would exceed a limit:
+license. On **any** verdict other than `VALID` — over a limit, `SUSPENDED`, `EXPIRED`, another
+product — it deletes the machine again and returns a `*tamga.ActivationRejectedError`; if that
+cleanup delete fails, the failure is carried in `RollbackErr`, the error matches
+`tamga.ErrActivationRollbackFailed`, and the delete's own error stays reachable through
+`errors.Is`/`errors.As`. The one exception is `HEARTBEAT_NOT_STARTED`: a machine created a moment
+ago cannot have pinged yet, so that verdict keeps the machine (check `meta.Code`) and you start
+the heartbeat:
 
 ```go
-machine, meta, err := client.ActivateMachine(ctx, tamga.CreateMachineOptions{
+machine, _, err := client.ActivateMachine(ctx, tamga.CreateMachineOptions{
 	LicenseID:   license.ID,
 	Fingerprint: "this-machine-fingerprint",
 }, nil)
-if errors.Is(err, tamga.ErrMachineOverLimit) {
-	log.Fatalf("activation refused: %s", meta.Code)
+var rejected *tamga.ActivationRejectedError
+if errors.As(err, &rejected) {
+	log.Fatalf("activation refused: %s (%s); rollback error: %v", rejected.Code, rejected.Detail, rejected.RollbackErr)
 }
 if err != nil {
 	log.Fatal(err)
@@ -119,7 +145,78 @@ if err != nil {
 > ```
 
 `examples/` holds runnable programs for validation, check-in, license/machine file verification,
-the machine lifecycle, and entitlement checks — `go run ./examples/validate -h` to start.
+the machine lifecycle, entitlement checks and a [secure integration](#secure-integration-checklist)
+— `go run ./examples/validate -h` to start.
+
+## Secure integration checklist
+
+An account has **one** Ed25519 signing key set for **all** its products, so a license file of
+product A verifies, signature and all, inside product B unless you say which product you are.
+Every item below closes a gap that a default, minimal integration leaves open. The complete,
+compiling program is [`examples/secure_integration`](examples/secure_integration/main.go).
+
+1. **Embed the public key set; never fetch it at runtime** (trust anchor, below).
+2. **Verify the pair** — `VerifyLicenseAndMachine` — with `WithExpectedProductID`,
+   `WithRequireEncrypted`, `WithRequireExpiry` and a trusted clock.
+3. **Pin the client to your product** — `WithProductID`, or `Scope.Product` on every call.
+4. **Require signed validation replies** — `WithResponseSigning(keys, true)`.
+5. **Gate features on signed data only** — the signed `entitlements` and `metadata`, never a
+   JSON:API `included` block, which the signature does not cover.
+6. **Use offline proofs v2** with a verifier nonce in the dataset and a `maxAge`.
+
+```go
+// 1. Trust anchor: keys compiled into the build, current and retired.
+keys, err := tamga.NewSigningKeySetFromPublicKeys(currentPubKeyB64, previousPubKeyB64)
+if err != nil {
+	log.Fatal(err)
+}
+
+// 3 + 4. Product-pinned client; replies must carry a valid signature.
+client, err := tamga.New(accountID,
+	tamga.WithLicenseKey(licenseKey),
+	tamga.WithProductID(productID),
+	tamga.WithResponseSigning(keys, true),
+)
+if err != nil {
+	log.Fatal(err)
+}
+_, meta, err := client.ValidateByKeyWithScope(ctx, licenseKey, &tamga.Scope{Fingerprint: &fingerprint})
+if err != nil {
+	log.Fatal(err) // includes RESPONSE_SIGNATURE_INVALID / _MISSING
+}
+if !meta.IsValid() { // a nil error is not a valid license
+	log.Fatalf("not valid: %s", meta.Code)
+}
+
+// 2 + 5. Offline: both files, bound to each other, against the pinned keys.
+pair, err := tamga.VerifyLicenseAndMachine(licPEM, machPEM, licenseKey, fingerprint, keys,
+	tamga.WithExpectedProductID(productID),
+	tamga.WithRequireEncrypted(),
+	tamga.WithRequireExpiry(),
+	tamga.WithRequiredEntitlements("export"),
+	tamga.WithClock(trustedNow),
+)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(pair.License.Payload.Data.Attributes.Entitlements)
+```
+
+Offline proofs v2 (6) are shown under [Offline proofs](#offline-proofs).
+
+**Trust anchor rule.** A key set fetched at runtime (`ListSigningKeys`, `GetSigningKeySet`) is
+only trustworthy inside a backend **you** control. An application installed on a customer's
+machine or site must verify only against keys compiled into its build, and must **never merge
+fetched keys into that set**: doing so lets a rogue host, a TLS-intercepting proxy or an edited
+config inject the attacker's own key and sign any license. Handle rotation by shipping the new
+public key in a release *before* rotating, and keep retired keys in the set. The fetch methods
+are unchanged and remain for vendor tooling.
+
+**Bound the offline period yourself.** The server caps a file's `exp` at the license's own
+expiry, but a perpetual license checked out without a `ttl` yields a file that never expires —
+deliberately, so an on-premises site that cannot reach Tamga keeps its license for the whole
+term. If you want a bounded offline window, request a `ttl` at checkout and verify with
+`WithRequireExpiry`.
 
 ### Reads, cleanup and the rest of the surface
 
@@ -156,8 +253,7 @@ machine, meta, err := client.ActivateMachineIdempotent(ctx, opts, nil)
 It looks the existing machine up scoped to the caller's own license and returns it. When the
 fingerprint is taken on a **different** license — possible under `UNIQUE_PER_POLICY` or
 `UNIQUE_PER_ACCOUNT` — the lookup finds nothing and the original `409` is re-raised rather than
-resolved: adopting that row would attach the caller to a seat its license does not own, and a
-machine resource carries no `license_id` with which it could ever notice. Unlike
+resolved: adopting that row would attach the caller to a seat its license does not own. Unlike
 `ActivateMachine`, an over-limit verdict on the recovery path does **not** delete the machine —
 it was already there.
 
@@ -289,8 +385,37 @@ public key.
 
 ### License files (`.lic`)
 
-`CheckOutLicense` downloads the certificate; `(*LicenseFile).Verify` checks the Ed25519
-signature, decrypts if the file is encrypted, and enforces the signed expiry.
+`CheckOutLicense` downloads the certificate. Under license-key auth it asks for an **encrypted**
+file by default (`CheckOutOptions.AllowPlain` opts out): a plain file is readable by anyone and
+copies to any machine, and a current server answers `422 ENCRYPTION_REQUIRED`
+(`tamga.ErrEncryptionRequired`) to a license key asking for one.
+
+`(*LicenseFile).VerifyWithOptions` checks the Ed25519 signature, decrypts if the file is
+encrypted, and enforces — in this fixed order — the encryption requirement, the payload shape
+(`policy_id` and `product_id` must be present), the license key (a plain file's signed key must
+equal yours: `ErrLicenseKeyMismatch`), your expected product and policies (`ErrProductMismatch`,
+`ErrPolicyMismatch`), the signed `exp` and `iat` (a file issued more than 60 s in the future is
+`ErrFileNotYetValid`, the signature of a rolled-back clock), the license's own state, and your
+required entitlements. `Verify` runs the same checks with the defaults. Product and policy come
+**before** expiry and state on purpose: an expired or suspended file of another product is
+`ErrProductMismatch` and never reaches a grace-period handler.
+
+| Option | Default | Effect |
+|---|---|---|
+| `WithExpectedProductID(id)` | none | other product: `ErrProductMismatch` |
+| `WithExpectedPolicyIDs(ids...)` | none | policy not in the set: `ErrPolicyMismatch` |
+| `WithRequireEncrypted()` | off — **set it** | plain file: `ErrEncryptionRequired` |
+| `WithRequireExpiry()` | off | no `exp`: `ErrExpiryRequired` |
+| `WithEnforceLicenseState(bool)` | **on** | suspended: `*LicenseSuspendedError`; expiry 60 s past: `*LicenseExpiredError` |
+| `WithRequiredEntitlements(codes...)` | none | `ErrEntitlementsMissing`, or `ErrEntitlementsUnavailable` if the payload has none. **Exact, case-sensitive** match: the online server's `scope.entitlements` is case-insensitive, offline is not |
+| `WithClock(func() int64)` | system clock | the clock for every time check |
+
+`*LicenseSuspendedError`, `*LicenseExpiredError` and `*ExpiredError` carry the **verified**
+payload — only because the signature, key, product and policy checks already passed — so an
+application with a grace period can catch the error and keep reading the signed limits.
+Everything earlier in the order returns an error that exposes no payload. The first two also match `ErrLicenseSuspended` / `ErrLicenseExpired` through `errors.Is`.
+`LicensePayload.Raw` keeps the verified JSON as signed, so a signed field this SDK does not
+model yet is never lost.
 
 ```go
 package main
@@ -304,15 +429,16 @@ import (
 	"github.com/tamga-sh/tamga-go"
 )
 
-func verifyLicenseFile(pemText string, accountPubKey ed25519.PublicKey, licenseKey string) {
+func verifyLicenseFile(pemText string, accountPubKey ed25519.PublicKey, licenseKey, productID string) {
 	file, err := tamga.ParseLicenseFile(pemText)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// licenseKey is needed only for an "aes-256-gcm+ed25519+v2" file;
-	// pass "" for a plain "base64+ed25519+v2" one.
-	payload, err := file.Verify(accountPubKey, licenseKey)
+	// licenseKey decrypts an "aes-256-gcm+ed25519+v2" file, and is compared
+	// with the key a plain "base64+ed25519+v2" file carries.
+	payload, err := file.VerifyWithOptions(accountPubKey, licenseKey,
+		tamga.WithExpectedProductID(productID), tamga.WithRequireEncrypted(), tamga.WithRequireExpiry())
 
 	var expired *tamga.ExpiredError
 	switch {
@@ -331,8 +457,9 @@ func verifyLicenseFile(pemText string, accountPubKey ed25519.PublicKey, licenseK
 }
 ```
 
-Set `LicenseFile.Now` to a server-supplied timestamp if you do not want to trust the local clock
-(a user winding their system clock back is the obvious way to revive an expired file).
+Pass `WithClock` (or set `LicenseFile.Now`) with a server-supplied timestamp if you do not want to
+trust the local clock — a user winding their system clock back is the obvious way to revive an
+expired file.
 
 ### Machine files (`.machine`)
 
@@ -370,8 +497,17 @@ default:
 }
 ```
 
-Set `MachineFile.Now` to a server-supplied timestamp for the same reason you would set
-`LicenseFile.Now`.
+A **plain** machine file is not bound to a machine by its key the way an encrypted one is, so
+`Verify` compares the fingerprint you pass with the signed one (`ErrFingerprintMismatch`) — always
+on. `VerifyWithOptions` adds `WithRequireEncrypted`, `WithRequireExpiry`, `WithExpectedLicenseID`,
+`WithExpectedPolicyIDs` and `WithClock`. The machine's `license_id` and `policy_id` are modelled
+on `MachineAttributes`; a file from a server that predates them still verifies unless you ask for
+an expectation on them.
+
+To bind a license file and its machine file to each other, use `VerifyLicenseAndMachine` (see the
+[checklist](#secure-integration-checklist)): it requires the machine's `license_id` to be the
+license's id (`ErrLicenseMismatch`) and the two `policy_id`s to agree (`ErrPolicyMismatch`).
+(That helper needs an Ed25519-signed machine file; RSA/ECDSA-signed ones go through `Verify`.)
 
 `tamga.ParsePKIXPublicKey(der)` is re-exported for loading a key from an SPKI DER blob without
 importing `crypto/x509` yourself — but note that **the API does not publish every account key as
@@ -388,13 +524,15 @@ authentic — but against the single current key it fails with `ErrInvalidSignat
 error a forgery produces. A paying customer gets locked out and the error points support at the
 wrong problem.
 
-`VerifyWithKeySet` verifies against every key the account has ever held, so the two outcomes stop
-being the same error:
+`VerifyWithKeySet` verifies against every key in a set, so the two outcomes stop being the same
+error. **The set must be compiled into your build** — see the trust-anchor rule in the
+[checklist](#secure-integration-checklist): never build it from `GET /signing-keys` inside an
+application that runs on a customer's machine.
 
 ```go
-// One call, cacheable for the life of the process: a rotation adds a key,
-// it never invalidates the ones already there.
-keys, err := client.GetSigningKeySet(ctx)
+// Current and retired keys, compiled in. A rotation adds a key; it never
+// invalidates the ones already there.
+keys, err := tamga.NewSigningKeySetFromPublicKeys(currentPubKeyB64, previousPubKeyB64)
 if err != nil {
 	log.Fatal(err)
 }
@@ -413,16 +551,17 @@ case err == nil:
 
 case errors.Is(err, tamga.ErrUnknownSigningKey):
 	// NOT a forgery. The file names a key this set does not hold, which is
-	// what a genuine pre-rotation file looks like against a stale set.
+	// what a genuine post-rotation file looks like to a build that predates
+	// the rotation. The remedy is a release that carries the new public key
+	// — do not make the app fetch keys to cure it.
 	errors.As(err, &unknownKey)
-	log.Printf("stale key set: file names %s, we hold %v", unknownKey.KeyID, unknownKey.Available)
+	log.Printf("build predates a rotation: file names %s, we hold %v", unknownKey.KeyID, unknownKey.Available)
 
 case errors.Is(err, tamga.ErrSigningKeyNotPublished):
 	// A pre-patch file: the account had published no Ed25519 key when it
 	// was issued, so it signed with the id of the empty string. A patched
 	// server publishes one from creation and refuses check-out with
-	// 422 SIGNING_KEY_MISSING instead, so a fresh checkout — not a key-set
-	// refresh — is the fix.
+	// 422 SIGNING_KEY_MISSING instead, so a fresh checkout is the fix.
 	log.Print("pre-patch file signed with the empty-key id; request a fresh checkout")
 
 case errors.Is(err, tamga.ErrInvalidSignature):
@@ -431,47 +570,62 @@ case errors.Is(err, tamga.ErrInvalidSignature):
 }
 ```
 
+`VerifyWithKeySetOptions` takes the same `VerifyOption`s as `VerifyWithOptions`.
 `(*MachineFile).VerifyWithKeySet` takes the same set alongside the scheme, license key and
 fingerprint.
 
-**Reading the key set without the API.** `GET /signing-keys` authorizes on `account.read`, which
-a license-key credential does not hold — an embedded client gets `403` there unconditionally.
-Pin the public keys in your binary instead:
+`GET /signing-keys` authorizes on `account.read`, which a license-key credential does not hold,
+so an embedded client gets `403` there unconditionally — and must not work around that by
+fetching through someone else's connection. `ListSigningKeys` / `GetSigningKeySet` exist for
+vendor backends and tooling that control their own connection. Keys you hold are indexed
+by `tamga.KeyID(publicKeyB64)`, the `kid` a file signed with that key will name — note it hashes
+the **base64 string**, never the 32 decoded bytes. `NewSigningKeySetFromPublicKeys` is strict on
+purpose: a mistyped key fails at startup rather than reporting every genuine file in the field
+as signed by an unknown key.
 
-```go
-keys, err := tamga.NewSigningKeySetFromPublicKeys(currentPubKeyB64, previousPubKeyB64)
-```
-
-That path is strict on purpose: a mistyped key fails at startup rather than reporting every
-genuine file in the field as signed by an unknown key. `tamga.KeyID(publicKeyB64)` computes the
-`kid` a file signed with that key will name — note it hashes the **base64 string**, never the 32
-decoded bytes.
-
-Both existing entry points are untouched: `Verify` keeps its exact signature and behaviour and
-remains the right call when you hold one key and know it.
+Both existing entry points are untouched: `Verify` keeps its exact signature and remains the
+right call when you hold one key and know it.
 
 ### Offline proofs
 
-A lighter alternative to a full machine checkout: `GenerateOfflineProof` returns a
-`"v1x0.<base64>"` string, and `VerifyOfflineProof` checks it against the exact tuple it was
-generated for.
+A lighter alternative to a full machine checkout. `GenerateOfflineProofResult` returns the
+legacy `proof` and, from a current server, a `ProofV2` (`"v2.<payload>.<signature>"`, Ed25519).
+A v2 proof is signed with the same key set as license files and binds an issue time, the license
+(id, policy, product, suspended state), the machine and your dataset.
+`VerifyOfflineProofV2` verifies the signature **before** it decodes anything, then checks the
+account, machine and fingerprint you expect, optionally the license and product, a suspended
+license (`ErrLicenseSuspended`), a proof issued in the future (`ErrProofNotYetValid`), and its age
+against the **required** `maxAge` (`ErrProofTooOld`; pass `tamga.ProofMaxAgeUnlimited` to accept
+any age on purpose). Put a fresh verifier nonce in the dataset and require it back — that is what
+stops a captured proof being replayed.
+
+Generating a proof needs a bearer token with an admin/developer/product/environment role, not a
+license key.
 
 ```go
-machine, proof, err := client.GenerateOfflineProof(ctx, machineID, map[string]any{"cores": 8})
+nonce := "fresh-random-value" // one per verification
+result, err := client.GenerateOfflineProofResult(ctx, machineID, map[string]any{"nonce": nonce})
 if err != nil {
 	log.Fatal(err)
 }
+if result.ProofV2 == nil {
+	log.Fatal("the server predates offline proofs v2")
+}
 
-err = tamga.VerifyOfflineProof(
-	accountRSAPubKey,
-	accountID,
-	machine.ID,
-	machine.Attributes.Fingerprint,
-	map[string]any{"cores": 8},
-	proof,
-)
-fmt.Println("proof valid:", err == nil)
+// Later, entirely offline, against the keys compiled into your build.
+payload, err := tamga.VerifyOfflineProofV2(*result.ProofV2, keys, tamga.ProofV2Expectation{
+	AccountID:   accountID,
+	MachineID:   machineID,
+	Fingerprint: fingerprint,
+	ProductID:   productID,
+	Dataset:     map[string]any{"nonce": nonce},
+}, 10*time.Minute)
+fmt.Println("proof valid:", err == nil, payload != nil)
 ```
+
+The legacy `"v1x0.<base64>"` proof and `VerifyOfflineProof` still work but are **deprecated**: a
+v1x0 proof binds only the `(account, machine, fingerprint, dataset)` tuple — no issue time, no
+license or product, no suspended state — so a proof captured once verifies forever.
 
 ## Security notes
 
@@ -545,16 +699,30 @@ Every claim below is implemented at the cited location.
 - **Server error bodies are never trusted to be well-formed.** A non-JSON:API error page falls
   back to a synthetic `UNKNOWN` `*APIError` carrying only the status (`client.go::mapError`).
 
+- **Credentials never print.** The auth transports, `*Client` and `LicenseAttributes` (the
+  license `Key`) render `***` under every `fmt` verb, and transport errors carry the request URL
+  without its query string, so a `?token=` credential or a presigned storage signature never
+  reaches a log (`redaction_test.go`).
+- **Responses are bounded and redirects are pinned.** API response bodies are capped (16 MiB,
+  1 MiB for error bodies; `http_hardening.go`), and API calls refuse a redirect to another host
+  or from https to http — net/http would otherwise forward `Tamga-OTP`, and `Authorization` on
+  an https-to-http hop. Your own `CheckRedirect`, if any, still runs first.
+- **Signed validation replies** (`WithResponseSigning`, `response_signing.go`) are verified in a
+  fixed order — the `Signature-Input` form, nonce, content digest, the signature base, signature,
+  then `|created − ts| ≤ 60 s` — against the 11 golden vectors in `testdata/hardening-vectors/`.
+  A request that sent a body (validate-key, validate) must be answered in the 5-component form
+  and the signature also covers the digest of the request body this client sent — recomputed
+  locally from the exact bytes, never read from the reply — so a relay cannot strip `scope`
+  members and forward the server's signed VALID of the unscoped call; a body-less request
+  (quick-validate) takes the 4-component form, and the wrong form in either direction is rejected.
+  The local clock is not used; a reply that fails is never returned.
+
 `checkout_license.go`, `checkout_machine.go`, `proof.go`, and everything under
 `internal/crypto/` carry a mandatory security review before merge — see
 [`SECURITY.md`](SECURITY.md).
 
 ## Known gaps
 
-- **`.machine` files carry no signed expiry.** Only `.lic` files have the v2 `meta` claims;
-  `(*MachineFile).Verify` enforces the signature and the scheme, not a lifetime. A machine
-  file's practical bound is the `ttl` requested at checkout plus the fact that decryption
-  requires the target fingerprint.
 - **`Scope.Version` and `Scope.Checksum` are never sent.** The server rejects the entire
   validate call with `422 SCOPE_NOT_SUPPORTED` the moment either appears, before running any
   validation — so setting them could only break a request that would otherwise have worked.
