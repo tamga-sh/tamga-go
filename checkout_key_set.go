@@ -143,6 +143,14 @@ func unverifiedKeyID(plaintext []byte) string {
 // licenseKey is required only for the encrypted variant, exactly as in
 // Verify — pass "" for a plain AlgBase64Ed25519 file.
 func (f *LicenseFile) VerifyWithKeySet(keys *SigningKeySet, licenseKey string) (*VerifiedLicenseFile, error) {
+	return f.VerifyWithKeySetOptions(keys, licenseKey)
+}
+
+// VerifyWithKeySetOptions is VerifyWithKeySet with caller-chosen checks — see
+// (*LicenseFile).VerifyWithOptions for the options and the fixed order of
+// checks, which are identical here.
+func (f *LicenseFile) VerifyWithKeySetOptions(keys *SigningKeySet, licenseKey string, opts ...VerifyOption) (*VerifiedLicenseFile, error) {
+	cfg := newVerifyConfig(opts)
 	// Step 0: the same format gate Verify runs first, before any key is
 	// tried. See validateLicenseFileAlg.
 	if err := validateLicenseFileAlg(f.Alg); err != nil {
@@ -163,11 +171,7 @@ func (f *LicenseFile) VerifyWithKeySet(keys *SigningKeySet, licenseKey string) (
 		if !internalcrypto.VerifyEd25519(entry.publicKey, []byte(f.Enc), sigBytes) {
 			continue
 		}
-		plaintext, derr := f.decodePlaintext(licenseKey)
-		if derr != nil {
-			return nil, derr
-		}
-		payload, perr := f.payloadFrom(plaintext)
+		payload, perr := f.finishVerify(licenseKey, cfg)
 		if perr != nil {
 			return nil, perr
 		}
@@ -209,6 +213,13 @@ func (f *LicenseFile) VerifyWithKeySet(keys *SigningKeySet, licenseKey string) (
 // authentic file as a forgery, which is the exact failure this whole file
 // exists to prevent. Hence the refusal up front.
 func (f *MachineFile) VerifyWithKeySet(scheme LicenseScheme, keys *SigningKeySet, licenseKey, fingerprint string) (*VerifiedMachineFile, error) {
+	return f.VerifyWithKeySetOptions(scheme, keys, licenseKey, fingerprint)
+}
+
+// VerifyWithKeySetOptions is VerifyWithKeySet with caller-chosen checks — see
+// (*MachineFile).VerifyWithOptions.
+func (f *MachineFile) VerifyWithKeySetOptions(scheme LicenseScheme, keys *SigningKeySet, licenseKey, fingerprint string, opts ...VerifyOption) (*VerifiedMachineFile, error) {
+	cfg := newVerifyConfig(opts)
 	if scheme == SchemeRSA2048JWTRS256 {
 		return nil, ErrSchemeNotSupported
 	}
@@ -248,11 +259,7 @@ func (f *MachineFile) VerifyWithKeySet(scheme LicenseScheme, keys *SigningKeySet
 		if !verified {
 			continue
 		}
-		plaintext, derr := f.decodePlaintext(encPrefix, licenseKey, fingerprint)
-		if derr != nil {
-			return nil, derr
-		}
-		payload, perr := f.payloadFrom(plaintext)
+		payload, perr := f.finishVerify(encPrefix, licenseKey, fingerprint, cfg)
 		if perr != nil {
 			return nil, perr
 		}

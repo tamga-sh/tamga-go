@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -85,4 +86,34 @@ func guardRedirects(hc *http.Client) *http.Client {
 		return nil
 	}
 	return &guarded
+}
+
+// redactURLError returns err with the query string (and any userinfo) removed
+// from the URL a *url.Error carries. net/http embeds the full request URL in
+// every transport failure, and QueryParamAuth puts its credential — and a
+// presigned storage URL its signature — in exactly that query. The chain
+// stays intact: errors.Is/As, Timeout and Unwrap behave as before.
+func redactURLError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	redactedErr := *ue
+	redactedErr.URL = stripURLSecrets(ue.URL)
+	return &redactedErr
+}
+
+// stripURLSecrets drops the query, fragment and userinfo from rawURL. An
+// unparsable URL is replaced wholesale rather than printed.
+func stripURLSecrets(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<unparsable url>"
+	}
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.User = nil
+	return u.String()
 }

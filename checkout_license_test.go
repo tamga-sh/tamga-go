@@ -33,7 +33,7 @@ func testEd25519Keypair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
 }
 
 func representativeLicensePayloadJSON() string {
-	return `{"data":{"id":"lic-id","type":"licenses","attributes":{"name":"Acme Corp","key":"lic-abc123","status":"ACTIVE","expiry":null,"suspended":false,"protected":false,"uses":0,"scheme":null,"encrypted":false,"strict":false,"floating":false,"max_machines":null,"max_uses":null,"max_users":null,"last_validated_at":null,"last_check_in_at":null,"last_check_out_at":null,"machines_count":0,"metadata":{},"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}},"meta":{"iat":1767225600,"jti":"test-jti","kid":"test-kid"}}`
+	return `{"data":{"id":"lic-id","type":"licenses","attributes":{"policy_id":"01936f3e-0000-7000-8000-00000000c001","product_id":"01936f3e-0000-7000-8000-00000000d001","name":"Acme Corp","key":"lic-abc123","status":"ACTIVE","expiry":null,"suspended":false,"protected":false,"uses":0,"scheme":null,"encrypted":false,"strict":false,"floating":false,"max_machines":null,"max_uses":null,"max_users":null,"last_validated_at":null,"last_check_in_at":null,"last_check_out_at":null,"machines_count":0,"metadata":{},"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}},"meta":{"iat":1767225600,"jti":"test-jti","kid":"test-kid"}}`
 }
 
 // buildLicensePEM builds a .lic PEM exactly the way the real server does
@@ -359,7 +359,7 @@ func TestLicenseFileVerify_WrongLicenseKeyIsDecryptionFailedNotForgery(t *testin
 	if err != nil {
 		t.Fatalf("ParseLicenseFile() error = %v", err)
 	}
-	file.Now = atEpoch()
+	file.Now = atIssue()
 	pub, err := base64.StdEncoding.DecodeString(signer.resource.Attributes.PublicKey)
 	if err != nil {
 		t.Fatalf("decode public key: %v", err)

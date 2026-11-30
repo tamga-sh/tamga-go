@@ -46,6 +46,14 @@ type Machine struct {
 // which kind it has — so never size a ping interval from it. Read the
 // policy instead: Client.HeartbeatIntervalForLicense.
 type MachineAttributes struct {
+	// LicenseID and PolicyID are always present in a signed .machine payload.
+	// An empty string means the server did not send them.
+	LicenseID string `json:"license_id"`
+	PolicyID  string `json:"policy_id"`
+	// OwnerID, GroupID and EnvironmentID are the optional relationships.
+	OwnerID         *string         `json:"owner_id"`
+	GroupID         *string         `json:"group_id"`
+	EnvironmentID   *string         `json:"environment_id"`
 	Platform        *string         `json:"platform"`
 	NextHeartbeatAt *string         `json:"next_heartbeat_at"`
 	Memory          *int64          `json:"memory"` // megabytes, not bytes

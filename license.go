@@ -25,6 +25,28 @@ type License struct {
 
 // LicenseAttributes is the attribute bag of a License resource.
 type LicenseAttributes struct {
+	// PolicyID and ProductID are always present in a signed .lic payload and
+	// in an online validate response. An empty string means the server did
+	// not send them (an older server on a route that omits them).
+	PolicyID  string `json:"policy_id"`
+	ProductID string `json:"product_id"`
+	// OwnerID, GroupID and EnvironmentID are the optional relationships.
+	OwnerID       *string `json:"owner_id"`
+	GroupID       *string `json:"group_id"`
+	EnvironmentID *string `json:"environment_id"`
+	// MaxCores, MaxMemory (megabytes), MaxDisk (megabytes) and MaxProcesses
+	// are the policy-derived limits; nil means unlimited, as with MaxMachines.
+	MaxCores     *int64 `json:"max_cores"`
+	MaxMemory    *int64 `json:"max_memory"`
+	MaxDisk      *int64 `json:"max_disk"`
+	MaxProcesses *int64 `json:"max_processes"`
+	// Entitlements are the entitlement codes, sorted ascending, signed into a
+	// checkout payload. nil means the field was absent (an ordinary license
+	// response, or a file from a server that predates it) — NOT "no
+	// entitlements"; an empty non-nil slice means the license holds none.
+	// Gate features on this field or on Metadata, never on a JSON:API
+	// `included` block, which is not covered by the signature.
+	Entitlements    []string        `json:"entitlements"`
 	MaxMachines     *int32          `json:"max_machines"`
 	Key             *string         `json:"key"`
 	LastCheckInAt   *string         `json:"last_check_in_at"`
@@ -45,6 +67,21 @@ type LicenseAttributes struct {
 	Encrypted       bool            `json:"encrypted"`
 	Suspended       bool            `json:"suspended"`
 }
+
+// String implements fmt.Stringer with the license key redacted, so printing a
+// License (log.Printf("%+v", lic)) cannot leak it. JSON encoding is left
+// untouched: a License round-trips through json.Marshal unchanged.
+func (a LicenseAttributes) String() string {
+	type plain LicenseAttributes // drops the methods, so Sprintf cannot recurse
+	if a.Key != nil {
+		masked := "***"
+		a.Key = &masked
+	}
+	return fmt.Sprintf("%+v", plain(a))
+}
+
+// GoString implements fmt.GoStringer; see String.
+func (a LicenseAttributes) GoString() string { return a.String() }
 
 // Scope constrains ValidateByID, sent as meta.scope in the request body.
 // Every field is optional — nil/omitted means "no constraint, skip this

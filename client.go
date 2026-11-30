@@ -38,6 +38,19 @@ type Client struct {
 	entCacheOnce sync.Once
 }
 
+// String implements fmt.Stringer. The Client holds credentials (the auth
+// transport, the OTP), so the default struct formatting is replaced with
+// the non-secret configuration only.
+func (c *Client) String() string {
+	if c == nil {
+		return "<nil *tamga.Client>"
+	}
+	return fmt.Sprintf("tamga.Client{accountID: %q, baseURL: %q, apiVersion: %q, credentials: ***}", c.accountID, c.baseURL, c.apiVersion)
+}
+
+// GoString implements fmt.GoStringer; see String.
+func (c *Client) GoString() string { return c.String() }
+
 // Option configures a Client constructed via New.
 type Option func(*Client)
 
@@ -261,7 +274,7 @@ func (c *Client) doWith(hc *http.Client, req *http.Request) (*http.Response, err
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("tamga: request failed: %w", err)
+			return nil, fmt.Errorf("tamga: request failed: %w", redactURLError(err))
 		}
 
 		if resp.StatusCode != http.StatusTooManyRequests || !retryable || attempt >= c.maxRetries {
