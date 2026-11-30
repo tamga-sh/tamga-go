@@ -104,7 +104,7 @@ func (c *Client) CheckOutMachine(ctx context.Context, machineID string, opts Che
 
 func (c *Client) checkOutMachineGET(ctx context.Context, path string, opts CheckOutOptions) (*MachineFile, error) {
 	query := url.Values{}
-	query.Set("encrypt", strconv.FormatBool(opts.Encrypt))
+	query.Set("encrypt", strconv.FormatBool(c.effectiveEncrypt(opts)))
 	if opts.TTL != nil {
 		query.Set("ttl", strconv.Itoa(*opts.TTL))
 	}
@@ -116,7 +116,7 @@ func (c *Client) checkOutMachineGET(ctx context.Context, path string, opts Check
 }
 
 func (c *Client) checkOutMachinePOST(ctx context.Context, path string, opts CheckOutOptions) (*MachineFile, error) {
-	meta := map[string]any{"encrypt": opts.Encrypt}
+	meta := map[string]any{"encrypt": c.effectiveEncrypt(opts)}
 	if opts.TTL != nil {
 		meta["ttl"] = *opts.TTL
 	} else {

@@ -337,10 +337,14 @@ func createTimeLimitCode(code string) (ValidationCode, bool) {
 // Any non-limit create error (FINGERPRINT_TAKEN, a 401, a network
 // failure) propagates unchanged as (nil, nil, err).
 //
-// Deletion failures during rollback are not surfaced beyond that — the
-// ErrMachineOverLimit/meta pair is what the caller most needs; a machine
-// left behind after a failed rollback-delete is still visible to normal
-// machine-management calls for manual cleanup.
+// Any other non-VALID verdict (SUSPENDED, EXPIRED, a scope mismatch — the
+// server's or the client-side PRODUCT_SCOPE_MISMATCH/POLICY_SCOPE_MISMATCH
+// assertion) rolls back the same way and returns an *ActivationRejectedError.
+// That error also matches ErrMachineOverLimit for the over-limit codes. A
+// failed rollback delete is never swallowed: it is carried as
+// ActivationRejectedError.RollbackErr and stays reachable through errors.Is/As.
+// A network failure during the validate call still leaves the machine in
+// place and is returned as-is, because nothing says the verdict was bad.
 func (c *Client) ActivateMachine(ctx context.Context, opts CreateMachineOptions, scope *Scope) (*Machine, *ValidationMeta, error) {
 	machine, err := c.CreateMachine(ctx, opts)
 	if err != nil {
@@ -367,9 +371,11 @@ func (c *Client) ActivateMachine(ctx context.Context, opts CreateMachineOptions,
 		return machine, nil, valErr
 	}
 
-	if isOverageCode(meta.Code) {
-		_ = c.DeleteMachine(ctx, machine.ID)
-		return nil, meta, fmt.Errorf("%w (code=%s)", ErrMachineOverLimit, meta.Code)
+	if !meta.IsValid() {
+		// Not only the over-limit codes: a SUSPENDED, EXPIRED or scope-
+		// mismatched license must not keep a seat either.
+		rollbackErr := c.DeleteMachine(ctx, machine.ID)
+		return nil, meta, &ActivationRejectedError{Code: meta.Code, Detail: meta.Detail, RollbackErr: rollbackErr}
 	}
 
 	return machine, meta, nil

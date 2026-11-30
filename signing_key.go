@@ -29,6 +29,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
 )
 
 // keyIDPrefixBytes is how many bytes of the SHA-256 digest the server keeps
@@ -373,6 +374,26 @@ func (s *SigningKeySet) find(kid string) (signingKeyEntry, bool) {
 		}
 	}
 	return signingKeyEntry{}, false
+}
+
+// verifyEd25519 reports whether sig is a valid Ed25519 signature of message
+// under any key in the set, trying the key named by kid first and then the
+// rest. The kid only orders the attempts: it never restricts them and never
+// introduces a key, so a wrong or attacker-chosen kid cannot make a genuine
+// signature fail or a forged one pass.
+func (s *SigningKeySet) verifyEd25519(kid string, message, sig []byte) bool {
+	if s == nil {
+		return false
+	}
+	if e, ok := s.find(kid); ok && internalcrypto.VerifyEd25519(e.publicKey, message, sig) {
+		return true
+	}
+	for _, e := range s.entries {
+		if internalcrypto.VerifyEd25519(e.publicKey, message, sig) {
+			return true
+		}
+	}
+	return false
 }
 
 // Mismatched lists the published ids whose key material does not hash to

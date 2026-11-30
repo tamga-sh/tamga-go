@@ -411,7 +411,7 @@ func TestCheckOutLicense_GETVariantReturnsRawPEM(t *testing.T) {
 	defer closeFn()
 
 	ttl := 3600
-	file, err := c.CheckOutLicense(context.Background(), "lic-id", CheckOutOptions{Encrypt: false, TTL: &ttl})
+	file, err := c.CheckOutLicense(context.Background(), "lic-id", CheckOutOptions{AllowPlain: true, TTL: &ttl})
 	if err != nil {
 		t.Fatalf("CheckOutLicense() error = %v", err)
 	}

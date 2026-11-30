@@ -17,9 +17,45 @@ import (
 
 // CheckOutOptions configures CheckOutLicense and CheckOutMachine.
 type CheckOutOptions struct {
-	TTL     *int
+	// TTL is the requested lifetime in seconds. The server caps the file's
+	// exp at the license's own expiry, but a perpetual license checked out
+	// without a TTL yields a file that never expires — pass a TTL (and verify
+	// with WithRequireExpiry) when the offline period must be bounded.
+	TTL *int
+	// Encrypt requests an AES-256-GCM encrypted file.
 	Encrypt bool
 	UsePOST bool
+	// AllowPlain lets a client authenticated with a license key ask for a
+	// plain file. Without it such a client always requests an encrypted one:
+	// the server answers 422 ENCRYPTION_REQUIRED (ErrEncryptionRequired) to a
+	// plain request from a license key anyway, and a plain file can be copied
+	// to any machine. It has no effect for other credentials, whose default
+	// stays Encrypt as given.
+	AllowPlain bool
+}
+
+// effectiveEncrypt is the encrypt flag actually sent. Encrypt always wins; a
+// license-key credential encrypts by default unless AllowPlain says otherwise.
+func (c *Client) effectiveEncrypt(opts CheckOutOptions) bool {
+	if opts.Encrypt {
+		return true
+	}
+	return !opts.AllowPlain && usesLicenseKey(c.auth)
+}
+
+// usesLicenseKey reports whether auth presents a license key (the License
+// scheme, or Basic's license:<key> form) rather than a vendor token.
+func usesLicenseKey(auth AuthTransport) bool {
+	switch a := auth.(type) {
+	case LicenseKeyAuth, *LicenseKeyAuth:
+		return true
+	case BasicAuth:
+		return strings.HasPrefix(a.userPass, "license:")
+	case *BasicAuth:
+		return a != nil && strings.HasPrefix(a.userPass, "license:")
+	default:
+		return false
+	}
 }
 
 // LicenseFile is a parsed .lic checkout certificate: the {Enc, Sig, Alg}
@@ -147,7 +183,7 @@ func (c *Client) CheckOutLicense(ctx context.Context, licenseID string, opts Che
 
 func (c *Client) checkOutLicenseGET(ctx context.Context, path string, opts CheckOutOptions) (*LicenseFile, error) {
 	query := url.Values{}
-	query.Set("encrypt", strconv.FormatBool(opts.Encrypt))
+	query.Set("encrypt", strconv.FormatBool(c.effectiveEncrypt(opts)))
 	if opts.TTL != nil {
 		query.Set("ttl", strconv.Itoa(*opts.TTL))
 	}
@@ -159,7 +195,7 @@ func (c *Client) checkOutLicenseGET(ctx context.Context, path string, opts Check
 }
 
 func (c *Client) checkOutLicensePOST(ctx context.Context, path string, opts CheckOutOptions) (*LicenseFile, error) {
-	meta := map[string]any{"encrypt": opts.Encrypt}
+	meta := map[string]any{"encrypt": c.effectiveEncrypt(opts)}
 	if opts.TTL != nil {
 		meta["ttl"] = *opts.TTL
 	} else {
