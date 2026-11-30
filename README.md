@@ -21,7 +21,7 @@ The import path is the module path — there is no `pkg/` nesting, and the packa
 import "github.com/tamga-sh/tamga-go"
 ```
 
-Supported Go versions: 1.22 and 1.23 (the matrix `.github/workflows/ci.yml` gates on). The one
+Requires Go 1.25 or newer (the `go` directive in `go.mod`). The one
 external dependency is `golang.org/x/crypto`, for HKDF.
 
 ## Quickstart

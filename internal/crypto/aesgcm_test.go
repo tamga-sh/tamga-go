@@ -65,7 +65,8 @@ func TestAESGCM_RejectsWrongKey(t *testing.T) {
 func TestAESGCM_RejectsWrongNonceLength(t *testing.T) {
 	var key [32]byte
 	copy(key[:], "0123456789abcdef0123456789abcdef")
-	if _, err := SealAESGCM(key, []byte("short"), []byte("payload")); err == nil {
+	shortNonce := make([]byte, 5)
+	if _, err := SealAESGCM(key, shortNonce, []byte("payload")); err == nil {
 		t.Fatal("SealAESGCM() succeeded with a short nonce, want an error")
 	}
 	if _, err := OpenAESGCM(key, []byte("short"), []byte("ciphertext-and-tag-stub-bytes!!")); err == nil {

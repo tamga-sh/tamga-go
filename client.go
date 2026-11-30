@@ -240,6 +240,7 @@ func (c *Client) do(req *http.Request) (*http.Response, error) {
 // identical, because a throttled download-URL request needs backing off
 // exactly as much as any other.
 func (c *Client) doWith(hc *http.Client, req *http.Request) (*http.Response, error) {
+	hc = guardRedirects(hc)
 	retryable := isRetryable(req.Method, req.URL.Path)
 
 	// Buffer the body once so the request can actually be replayed; an
@@ -271,7 +272,7 @@ func (c *Client) doWith(hc *http.Client, req *http.Request) (*http.Response, err
 		delay := retryDelay(attempt, secs, ok)
 		// The response is being discarded, so its body must be drained and
 		// closed or the connection cannot be reused.
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyBytes)
 		_ = resp.Body.Close()
 
 		select {
@@ -412,7 +413,7 @@ func retryDelay(attempt int, retryAfter int, hasRetryAfter bool) time.Duration {
 func mapError(resp *http.Response) error {
 	defer func() { _ = resp.Body.Close() }()
 	info := ResponseInfoFromHeader(resp.Header)
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := readAllLimited(resp.Body, maxErrorBodyBytes)
 	if readErr != nil {
 		return &APIError{
 			HTTPStatus: resp.StatusCode,
@@ -470,7 +471,7 @@ func decodeJSONAPI[T any](ctx context.Context, c *Client, method, path string, b
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var env envelope[T]
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &env); err != nil {
 		return zero, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return env.Data, nil
@@ -495,7 +496,7 @@ func decodeJSONAPIWithMeta[T any, M any](ctx context.Context, c *Client, method,
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var env envelopeWithMeta[T, M]
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &env); err != nil {
 		return zeroT, zeroM, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return env.Data, env.Meta, nil
@@ -520,7 +521,7 @@ func decodeFlat[T any](ctx context.Context, c *Client, method, path string) (T, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var out T
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &out); err != nil {
 		return zero, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return out, nil
@@ -571,7 +572,7 @@ func doRawText(ctx context.Context, c *Client, method, path string, query url.Va
 		return "", mapError(resp)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(resp.Body)
+	body, err := readAllLimited(resp.Body, maxResponseBodyBytes)
 	if err != nil {
 		return "", fmt.Errorf("tamga: read response body: %w", err)
 	}
