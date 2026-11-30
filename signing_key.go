@@ -17,9 +17,19 @@ package tamga
 //
 // Every offline file names its signer in a `kid` claim inside the signed
 // bytes (LicenseFileClaims.KeyID). This file is what finally makes that
-// claim useful: fetch the account's whole key history — retired keys
-// included, which is the entire point of the route — and verify through the
-// set rather than against a single key.
+// claim useful: verify through a set holding the account's whole key
+// history — retired keys included — rather than against a single key.
+//
+// ⚠️ TRUST ANCHOR. The set is what decides which signatures are believed, so
+// where it comes from is the security boundary. An application installed on a
+// customer's machine or site must verify only against public keys compiled
+// into its build (NewSigningKeySetFromPublicKeys). A set fetched at runtime
+// (ListSigningKeys, GetSigningKeySet) is trustworthy only inside a backend the
+// vendor controls: in a client app, a rogue host, a TLS-intercepting proxy or
+// an edited config can answer the fetch with the attacker's own key, and every
+// forged licence then verifies. Never merge fetched keys into the built-in
+// set. Rotation is handled by shipping the new public key in a release BEFORE
+// the account rotates, and by keeping retired keys in the set.
 
 import (
 	"context"
@@ -53,9 +63,10 @@ const ed25519Algorithm = "ed25519"
 // key column was never populated does not fail the checkout — it happily
 // signs every file it issues with this one id.
 //
-// Recognising it is what separates "your key set is stale, refresh it" from
-// "this file was issued before the account published a signing key". The
-// first is fixed on the client, by fetching the key set. The second is a
+// Recognising it is what separates "your key set is stale, ship the new key"
+// from "this file was issued before the account published a signing key". The
+// first is fixed by releasing a build that carries the new public key. The
+// second is a
 // PRE-PATCH condition: before the API patch account_signing_keys was
 // written only by a rotation, so an unrotated account signed with the id of
 // the empty string; the patched server publishes every account's key from
@@ -171,10 +182,11 @@ type signingKeyEntry struct {
 // SigningKeySet is the set of Ed25519 public keys an offline file is
 // allowed to have been signed by, indexed by the `kid` its claims name.
 //
-// Build one from the account's published keys with
-// (*Client).GetSigningKeySet or NewSigningKeySet, or — with no network at
-// all — from keys pinned in the application binary with
-// NewSigningKeySetFromPublicKeys. Then pass it to
+// In an application installed on a customer's machine or site, build it ONLY
+// from keys compiled into the binary with NewSigningKeySetFromPublicKeys, and
+// never merge keys fetched at runtime into it (see the trust-anchor note on
+// this file). NewSigningKeySet and (*Client).GetSigningKeySet are for vendor
+// backends and tooling that control their own connection. Then pass it to
 // (*LicenseFile).VerifyWithKeySet or (*MachineFile).VerifyWithKeySet.
 //
 // # Why a set, and why the kid never chooses the key
@@ -260,13 +272,14 @@ func NewSigningKeySet(keys []SigningKey) *SigningKeySet {
 // the caller already holds, each standard base64 of the raw 32 bytes — the
 // form the server publishes and stores.
 //
-// This is the offline path, and for an embedded client it is usually the
-// ONLY path: GET /signing-keys is gated on `account.read`, which the
-// LicenseToken role does not hold, so a client built WithLicenseKey gets
-// 403 there unconditionally (see (*Client).ListSigningKeys). Pin the
-// account's current and previous public keys in the application binary and
-// pass them here; verification then survives a rotation that happened
-// before the build shipped, with no network access at all.
+// This is THE path for an application installed on a customer's machine or
+// site, and the only trust anchor it should have: pin the account's current
+// and previous public keys in the build and pass them here, keeping retired
+// keys so older files still verify. (GET /signing-keys is gated on
+// `account.read`, which a license key does not hold, so a client built
+// WithLicenseKey could not fetch them anyway — and must not, see
+// (*Client).GetSigningKeySet.) To survive a rotation, ship the new public key
+// in a release before the account rotates.
 //
 // Strict where NewSigningKeySet is lenient: a key that is not valid base64
 // of exactly 32 bytes is an error rather than being skipped. A typo in a
@@ -422,7 +435,7 @@ func (s *SigningKeySet) Mismatched() []string {
 // conditions raised by VerifyWithKeySet — none is an API response — and all
 // three are deliberately distinct from ErrInvalidSignature, because
 // "authentic file, wrong or missing key" and "this file was tampered with"
-// are different incidents that call for opposite responses: refresh keys
+// are different incidents that call for opposite responses: ship the new key
 // and let the customer in, versus refuse the customer.
 var (
 	// ErrUnknownSigningKey is returned when a file's `kid` claim names a
@@ -433,9 +446,11 @@ var (
 	// cached set, or an application shipped with one pinned key. A tampered
 	// file whose `kid` IS known fails as ErrInvalidSignature instead.
 	//
-	// Fetch the key set again ((*Client).GetSigningKeySet) or ship an
-	// application update carrying the new public key, then retry. The
-	// accompanying *UnknownSigningKeyError carries the claimed `kid` and
+	// The remedy is an application update carrying the new public key. Do
+	// NOT make a client app fetch keys on this error: that hands the choice
+	// of trusted keys to whoever controls the connection. (A vendor backend
+	// that owns its connection may refetch with (*Client).GetSigningKeySet.)
+	// The accompanying *UnknownSigningKeyError carries the claimed `kid` and
 	// the ones the set held.
 	ErrUnknownSigningKey = errors.New("tamga: no signing key for the kid this file names")
 
@@ -516,6 +531,10 @@ func (e *UnknownSigningKeyError) Unwrap() error {
 // them to NewSigningKeySet, or call (*Client).GetSigningKeySet to do both
 // in one step.
 //
+// ⚠️ TRUST ANCHOR: use this from a backend the vendor controls, never to
+// bootstrap trust in an application installed on a customer's machine. See
+// GetSigningKeySet.
+//
 // ⚠️ NOT callable with a license key. This route authorizes on
 // `account.read` (accounts/list_signing_keys.rs, AccountPolicy::can_read),
 // and `account.read` is NOT in the LicenseToken role's default permission
@@ -524,12 +543,10 @@ func (e *UnknownSigningKeyError) Unwrap() error {
 // is a role gap, not a setting, so nothing an operator can change on the
 // licence fixes it. Same shape as GET /policies/{id}, but unlike that one
 // there is no equivalent route reachable through a permission the role does
-// hold. Two ways round it, both supported here:
-//
-//  1. pin the public keys in the application binary and build the set with
-//     NewSigningKeySetFromPublicKeys — no network, no permission; or
-//  2. have the application's own backend call this with a bearer token
-//     whose role carries `account.read` and serve the result onward.
+// hold. A client application's answer is to verify only against public keys
+// compiled into its build (NewSigningKeySetFromPublicKeys); only a vendor
+// backend, holding a bearer token whose role carries `account.read`, calls
+// this route.
 func (c *Client) ListSigningKeys(ctx context.Context) ([]SigningKey, error) {
 	keys, err := decodeJSONAPI[[]SigningKey](ctx, c, "GET", "/signing-keys", nil)
 	if err != nil {
@@ -542,11 +559,21 @@ func (c *Client) ListSigningKeys(ctx context.Context) ([]SigningKey, error) {
 // them as a SigningKeySet ready to verify through — ListSigningKeys
 // followed by NewSigningKeySet.
 //
-// One call, and the result is worth holding for the life of the process: a
-// rotation ADDS a key rather than invalidating the ones already there, so a
-// cached set only ever goes stale for files signed after it was fetched —
-// which is exactly the condition ErrUnknownSigningKey names, and the signal
-// to call this again. There is nothing to poll.
+// ⚠️ TRUST ANCHOR. A key set fetched at runtime is only trustworthy in a
+// backend the vendor controls. An application installed on a customer's
+// machine or site must verify only against keys compiled into its build
+// (NewSigningKeySetFromPublicKeys) and must NEVER merge fetched keys into
+// that set: merging lets a rogue host, a TLS-intercepting proxy or an edited
+// config inject the attacker's own key and sign any license. Rotation is
+// handled by shipping the new public key in a release before rotating, with
+// retired keys kept in the set. This method is unchanged and remains the
+// right call for vendor backends and tooling.
+//
+// For a vendor backend, one call is worth holding for the life of the
+// process: a rotation ADDS a key rather than invalidating the ones already
+// there, so a cached set only goes stale for files signed after it was
+// fetched — the condition ErrUnknownSigningKey names. There is nothing to
+// poll.
 //
 //	keys, err := client.GetSigningKeySet(ctx)
 //	if err != nil {
@@ -554,8 +581,7 @@ func (c *Client) ListSigningKeys(ctx context.Context) ([]SigningKey, error) {
 //	}
 //	verified, err := file.VerifyWithKeySet(keys, licenseKey)
 //
-// Carries the same licence-key restriction as ListSigningKeys — read that
-// doc comment before wiring this into an embedded client.
+// Carries the same licence-key restriction as ListSigningKeys.
 func (c *Client) GetSigningKeySet(ctx context.Context) (*SigningKeySet, error) {
 	keys, err := c.ListSigningKeys(ctx)
 	if err != nil {

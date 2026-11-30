@@ -112,9 +112,11 @@ func unverifiedKeyID(plaintext []byte) string {
 //     current one.
 //   - the kid it names is not in the set → *UnknownSigningKeyError, matching
 //     errors.Is(err, ErrUnknownSigningKey). The file is very likely
-//     authentic and the key set is stale: refresh it with
-//     (*Client).GetSigningKeySet, or ship an application update carrying
-//     the new public key. Do NOT report this to a user as tampering.
+//     authentic and the key set is stale: ship an application update
+//     carrying the new public key (a client app must not fetch keys at
+//     runtime to cure this — see SigningKeySet's trust-anchor note; a
+//     vendor backend that owns its connection may refetch). Do NOT report
+//     this to a user as tampering.
 //   - the kid it names is UnpublishedSigningKeyID →
 //     *UnknownSigningKeyError matching errors.Is(err,
 //     ErrSigningKeyNotPublished) instead. This is a pre-patch artifact: the

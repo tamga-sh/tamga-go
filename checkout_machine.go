@@ -190,11 +190,14 @@ type MachinePayload struct {
 // SchemeEd25519Sign, *rsa.PublicKey for SchemeRSA2048PKCS1Sign/
 // SchemeRSA2048PKCS1PSSSign, or *ecdsa.PublicKey for SchemeECDSAP256Sign.
 //
-// licenseKey/fingerprint are required only for an encrypted
+// licenseKey/fingerprint are required to decrypt an encrypted
 // (aes-256-gcm+...) file — both are needed to re-derive the HKDF key (see
-// internal/crypto/hkdf.go); pass "" for a plain file. Needing the
-// fingerprint is what binds a machine file to one machine: it cannot be
-// opened anywhere else, even with the license key.
+// internal/crypto/hkdf.go); pass "" for a plain file. For an encrypted file
+// the fingerprint binds it to one machine through the key: it cannot be
+// opened anywhere else, even with the license key. A PLAIN file has no such
+// key, so whenever fingerprint is non-empty it is compared with the signed
+// fingerprint and a mismatch is ErrFingerprintMismatch — without that a plain
+// .machine file would copy to any number of machines.
 //
 // A machine file carries the same signed meta claims as a license file —
 // check_out_machine.rs builds {"data": .., "meta": LicenseFileClaims} and

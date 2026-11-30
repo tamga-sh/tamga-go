@@ -16,7 +16,17 @@
 //	if err != nil {
 //		log.Fatal(err)
 //	}
-//	license, meta, err := client.ValidateByKey(context.Background(), "YOUR-LICENSE-KEY")
+//	productID := "YOUR-PRODUCT-UUID"
+//	license, meta, err := client.ValidateByKeyWithScope(context.Background(), "YOUR-LICENSE-KEY",
+//		&tamga.Scope{Product: &productID})
+//
+// A nil error does not mean the license is valid: check meta.IsValid().
+// Always name your product (Scope.Product or WithProductID) — an account's
+// keys and licenses are shared across all its products. See the README's
+// "Secure integration checklist" for the complete set of checks, and note its
+// trust-anchor rule: verify offline files only against public keys compiled
+// into your build (NewSigningKeySetFromPublicKeys), never against a key set
+// fetched at runtime.
 //
 // # Authentication
 //
