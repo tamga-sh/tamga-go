@@ -108,13 +108,17 @@ func WithOTP(code string) Option {
 	return func(c *Client) { c.otp = code }
 }
 
-// WithProductID pins the client to one product. Every validation
-// (ValidateByKey, ValidateByID, QuickValidate, and so ActivateMachine) then
-// carries scope.product = id unless the caller's own Scope names a product,
-// and the client re-checks the reply's product_id itself: a license of another
-// product comes back valid=false with PRODUCT_SCOPE_MISMATCH whatever the
-// server said, which keeps validate-key product-safe against an older server
-// that silently drops the scope.
+// WithProductID pins the client to one product. Every scoped validation
+// (ValidateByKey, ValidateByID, and so ActivateMachine) then carries
+// scope.product = id unless the caller's own Scope names a product, and the
+// client re-checks the reply's product_id itself, failing closed: a license of
+// another product — or a reply that does not show its product at all — comes
+// back valid=false with PRODUCT_SCOPE_MISMATCH whatever the server said, which
+// keeps validate-key product-safe against an older server that silently drops
+// the scope.
+//
+// QuickValidate cannot carry a scope and its flat reply names no product, so
+// the pin does NOT apply to it: a pinned client must call ValidateByID instead.
 //
 // An account has ONE signing key set for all its products, so a client that
 // serves one product should always set this.

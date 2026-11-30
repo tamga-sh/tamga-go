@@ -77,7 +77,8 @@ func WithEnforceLicenseState(enforce bool) VerifyOption {
 }
 
 // WithRequiredEntitlements requires the signed entitlements to contain every
-// code (case-insensitive): a missing one is ErrEntitlementsMissing, and a
+// code, compared by exact, case-sensitive byte equality (the online server's
+// scope matching is case-insensitive; do not rely on that offline): a missing one is ErrEntitlementsMissing, and a
 // payload that carries no entitlements field at all is
 // ErrEntitlementsUnavailable. Only the signed attributes count, never a
 // JSON:API `included` block.
@@ -109,9 +110,13 @@ func constantTimeEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func containsFold(set []string, code string) bool {
+// containsExact reports whether code is held, by byte equality: no case
+// folding, no trimming, no Unicode normalisation. The online server matches
+// scope.entitlements case-insensitively; a code that only matches that way is
+// missing here.
+func containsExact(set []string, code string) bool {
 	for _, have := range set {
-		if strings.EqualFold(have, code) {
+		if have == code {
 			return true
 		}
 	}
@@ -136,7 +141,7 @@ func missingEntitlementsError(required, held []string) error {
 	}
 	var missing []string
 	for _, code := range required {
-		if !containsFold(held, code) {
+		if !containsExact(held, code) {
 			missing = append(missing, code)
 		}
 	}

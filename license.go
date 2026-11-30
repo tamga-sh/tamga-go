@@ -212,23 +212,25 @@ func (c *Client) effectiveScope(scope *Scope) *Scope {
 	return &merged
 }
 
-// assertScope is the client-side defence in depth behind the scope: it flips
-// the verdict when the license the server returned is not the product or
-// policy the scope asked for, whatever code the server reported. It compares
-// only what the reply carries — an empty product_id is "not sent", not a
-// mismatch.
+// assertScope is the client-side defence in depth behind the scope, and it
+// fails CLOSED: when the scope names a product (or policy) and the reply's
+// license resource carries a different one — or none at all — the verdict
+// becomes valid=false with PRODUCT_SCOPE_MISMATCH (POLICY_SCOPE_MISMATCH),
+// whatever code the server reported. A reply that cannot show it belongs to the
+// requested product is not trusted to. Only 2xx replies get here; a non-2xx
+// reply is the usual typed error and is never relabelled.
 func assertScope(scope *Scope, license *License, meta *ValidationMeta) {
 	if scope == nil {
 		return
 	}
 	attrs := license.Attributes
 	switch {
-	case scope.Product != nil && attrs.ProductID != "" && !strings.EqualFold(attrs.ProductID, *scope.Product):
+	case scope.Product != nil && !strings.EqualFold(attrs.ProductID, *scope.Product):
 		meta.Valid, meta.Code = false, ValidationCodeProductScopeMismatch
-		meta.Detail = "the license belongs to a different product than the one requested"
-	case scope.Policy != nil && attrs.PolicyID != "" && !strings.EqualFold(attrs.PolicyID, *scope.Policy):
+		meta.Detail = "the license is not shown to belong to the requested product"
+	case scope.Policy != nil && !strings.EqualFold(attrs.PolicyID, *scope.Policy):
 		meta.Valid, meta.Code = false, ValidationCodePolicyScopeMismatch
-		meta.Detail = "the license belongs to a different policy than the one requested"
+		meta.Detail = "the license is not shown to belong to the requested policy"
 	}
 }
 
@@ -272,6 +274,14 @@ func (c *Client) ValidateByID(ctx context.Context, licenseID string, opts *Valid
 // (no license resource) — cheaper than ValidateByID when the caller only
 // needs the result. GET /v1/accounts/{account_id}/licenses/{license_id}/actions/validate.
 //
+// ⚠️ NOT PRODUCT-BOUND. The reply is flat — no license resource, so no
+// product_id or policy_id — and GET quick-validate takes no scope. WithProductID
+// and every client-side scope assertion therefore CANNOT apply to it: a key of
+// another product comes back as an ordinary valid verdict. A client with a
+// product pin, or any explicit Scope, must call ValidateByID (the scoped POST)
+// instead; this method does not refuse a pinned client, so that choice is
+// yours.
+//
 // Unlike every other endpoint in this package, the response is plain
 // application/json with a flat {ts, valid, detail, code} body — no "data"
 // envelope (Tamga API protocol specification §1/§2) — decodeFlat
@@ -292,13 +302,6 @@ func (c *Client) ValidateByID(ctx context.Context, licenseID string, opts *Valid
 // guaranteed, call ValidateByID (with SkipTouch false) instead: the POST
 // route has no Origin branch at all.
 func (c *Client) QuickValidate(ctx context.Context, licenseID string) (*ValidationMeta, error) {
-	if c.productID != "" {
-		// GET quick-validate takes no scope, so a product pin could not be
-		// enforced through it, and its flat reply names no product to check
-		// by hand. The scoped POST returns the same verdict.
-		_, meta, err := c.ValidateByID(ctx, licenseID, nil)
-		return meta, err
-	}
 	path := fmt.Sprintf("/licenses/%s/actions/validate", escapePathSegment(licenseID))
 	meta, err := decodeValidationFlat[ValidationMeta](ctx, c, "GET", path)
 	if err != nil {

@@ -337,6 +337,11 @@ func createTimeLimitCode(code string) (ValidationCode, bool) {
 // Any non-limit create error (FINGERPRINT_TAKEN, a 401, a network
 // failure) propagates unchanged as (nil, nil, err).
 //
+// HEARTBEAT_NOT_STARTED is the exception: the machine is kept and the call
+// returns as for VALID (the verdict is still in meta), because a machine
+// created a moment ago cannot have sent its first heartbeat yet. Start the
+// heartbeat scheduler.
+//
 // Any other non-VALID verdict (SUSPENDED, EXPIRED, a scope mismatch — the
 // server's or the client-side PRODUCT_SCOPE_MISMATCH/POLICY_SCOPE_MISMATCH
 // assertion) rolls back the same way and returns an *ActivationRejectedError.
@@ -371,7 +376,11 @@ func (c *Client) ActivateMachine(ctx context.Context, opts CreateMachineOptions,
 		return machine, nil, valErr
 	}
 
-	if !meta.IsValid() {
+	// HEARTBEAT_NOT_STARTED is the one verdict that keeps the machine: one
+	// created a moment ago cannot have pinged yet, so a policy that requires
+	// heartbeats reports it on every fresh activation, and rolling back on it
+	// would make every such activation fail. The caller starts the heartbeat.
+	if !meta.IsValid() && meta.Code != ValidationCodeHeartbeatNotStarted {
 		// Not only the over-limit codes: a SUSPENDED, EXPIRED or scope-
 		// mismatched license must not keep a seat either.
 		rollbackErr := c.DeleteMachine(ctx, machine.ID)

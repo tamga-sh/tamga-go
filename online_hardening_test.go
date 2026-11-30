@@ -153,17 +153,26 @@ func TestProductPin_ExplicitScopeWinsOnConflict(t *testing.T) {
 	}
 }
 
-func TestPinnedQuickValidate_GoesThroughTheScopedPOST(t *testing.T) {
+func TestPinnedQuickValidate_StaysAFlatGETAndIsNotProductBound(t *testing.T) {
+	// GET quick-validate takes no scope and its flat reply names no product, so
+	// the pin cannot apply. The call is not refused or rerouted (that is the
+	// owner's decision); it is documented as not product-bound.
 	rs := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, validationBody(onlineProduct, onlinePolicy, true, "VALID"))
+		writeJSON(w, 200, `{"ts":"2025-11-30T00:00:00.000Z","valid":true,"detail":"d","code":"VALID"}`)
 	})
 	c := onlineClient(t, rs, WithProductID(onlineProduct))
 	meta, err := c.QuickValidate(context.Background(), "lic-1")
 	if err != nil || !meta.IsValid() {
 		t.Fatalf("QuickValidate() = %+v, %v", meta, err)
 	}
-	if calls := rs.callsSnapshot(); len(calls) != 1 || !strings.HasPrefix(calls[0], "POST ") {
-		t.Fatalf("calls = %v, want one POST: GET quick-validate takes no scope, so a pin cannot be enforced through it", calls)
+	if calls := rs.callsSnapshot(); len(calls) != 1 || !strings.HasPrefix(calls[0], "GET ") {
+		t.Fatalf("calls = %v, want one GET", calls)
+	}
+	doc := funcDoc(t, "license.go", "QuickValidate")
+	for _, want := range []string{"NOT PRODUCT-BOUND", "ValidateByID"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("QuickValidate doc comment lacks %q", want)
+		}
 	}
 }
 
@@ -210,14 +219,41 @@ func TestScopeAssertion_FlipsAReplyForAnotherPolicy(t *testing.T) {
 	}
 }
 
-func TestScopeAssertion_DoesNotFlipWhenTheReplyCarriesNoProductID(t *testing.T) {
+func TestScopeAssertion_FailsClosedWhenTheReplyCarriesNoProductOrPolicyID(t *testing.T) {
 	rs := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, validationBody("", "", true, "VALID"))
 	})
 	c := onlineClient(t, rs)
-	_, meta, err := c.ValidateByKeyWithScope(context.Background(), "KEY", &Scope{Product: strp(onlineProduct)})
+	ctx := context.Background()
+	_, meta, err := c.ValidateByKeyWithScope(ctx, "KEY", &Scope{Product: strp(onlineProduct)})
+	if err != nil || meta.Valid || meta.Code != ValidationCodeProductScopeMismatch {
+		t.Fatalf("product: meta = %+v, err = %v, want PRODUCT_SCOPE_MISMATCH for a reply that shows no product", meta, err)
+	}
+	_, meta, err = c.ValidateByID(ctx, "lic-1", &ValidateByIDOptions{Scope: &Scope{Policy: strp(onlinePolicy)}})
+	if err != nil || meta.Valid || meta.Code != ValidationCodePolicyScopeMismatch {
+		t.Fatalf("policy: meta = %+v, err = %v, want POLICY_SCOPE_MISMATCH for a reply that shows no policy", meta, err)
+	}
+}
+
+func TestScopeAssertion_DoesNotRelabelANon2xxReply(t *testing.T) {
+	rs := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 404, `{"errors":[{"title":"t","detail":"gone","code":"NOT_FOUND"}]}`)
+	})
+	c := onlineClient(t, rs, WithProductID(onlineProduct))
+	_, meta, err := c.ValidateByID(context.Background(), "lic-1", nil)
+	if !errors.Is(err, ErrNotFound) || meta != nil {
+		t.Fatalf("meta = %+v, err = %v, want the usual typed error", meta, err)
+	}
+}
+
+func TestScopeAssertion_NoScopeMeansNoAssertion(t *testing.T) {
+	rs := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, validationBody("", "", true, "VALID"))
+	})
+	c := onlineClient(t, rs)
+	_, meta, err := c.ValidateByID(context.Background(), "lic-1", nil)
 	if err != nil || !meta.IsValid() {
-		t.Fatalf("meta = %+v, err = %v, want an unflipped reply when there is nothing to compare", meta, err)
+		t.Fatalf("meta = %+v, err = %v: with no scope there is nothing to assert", meta, err)
 	}
 }
 
@@ -272,6 +308,9 @@ func TestActivateMachine_RollsBackOnAnyNonValidVerdict(t *testing.T) {
 			if tt.code == "TOO_MANY_MACHINES" && !errors.Is(err, ErrMachineOverLimit) {
 				t.Fatalf("error = %v, want it to keep matching ErrMachineOverLimit", err)
 			}
+			if errors.Is(err, ErrActivationRollbackFailed) {
+				t.Fatalf("error = %v: the rollback succeeded, so ErrActivationRollbackFailed must not match", err)
+			}
 			if got := rs.callsSnapshot(); got[len(got)-1] != "DELETE /v1/accounts/acct-123/machines/mach-id" {
 				t.Fatalf("calls = %v, want the created machine deleted last", got)
 			}
@@ -306,12 +345,32 @@ func TestActivateMachine_ReportsAFailedRollbackNextToTheVerdict(t *testing.T) {
 	if rejected.Code != ValidationCodeSuspended {
 		t.Fatalf("Code = %q", rejected.Code)
 	}
+	if !errors.Is(err, ErrActivationRollbackFailed) {
+		t.Fatalf("error = %v, want it to match ErrActivationRollbackFailed", err)
+	}
 	var api *APIError
 	if !errors.As(err, &api) || !errors.Is(err, ErrInternal) {
 		t.Fatalf("error = %v, want the rollback's APIError reachable through the chain", err)
 	}
 	if !strings.Contains(err.Error(), "SUSPENDED") || !strings.Contains(err.Error(), "rollback") {
 		t.Fatalf("message = %q, want both failures named", err.Error())
+	}
+}
+
+func TestActivateMachine_HeartbeatNotStartedKeepsTheMachine(t *testing.T) {
+	rs := activationServer(t, onlineProduct, "HEARTBEAT_NOT_STARTED", false, 204)
+	c := onlineClient(t, rs)
+	machine, meta, err := c.ActivateMachine(context.Background(), CreateMachineOptions{LicenseID: "lic-1", Fingerprint: "fp"}, nil)
+	if err != nil || machine == nil {
+		t.Fatalf("machine=%v err=%v: a fresh machine cannot have pinged, so this verdict must not roll back", machine, err)
+	}
+	if meta == nil || meta.Code != ValidationCodeHeartbeatNotStarted {
+		t.Fatalf("meta = %+v: the verdict must still be reported", meta)
+	}
+	for _, call := range rs.callsSnapshot() {
+		if strings.HasPrefix(call, "DELETE") {
+			t.Fatalf("calls = %v, HEARTBEAT_NOT_STARTED must not delete the machine", rs.callsSnapshot())
+		}
 	}
 }
 

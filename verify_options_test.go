@@ -291,8 +291,14 @@ func TestLicenseVerify_RequiredEntitlements(t *testing.T) {
 		t.Fatalf("absent field: error = %v, want ErrEntitlementsUnavailable", err)
 	}
 	held, pub2 := plainLicense(t, licSpec{entitlements: []string{"api", "export"}})
-	if _, err := held.VerifyWithOptions(pub2, "", WithRequiredEntitlements("API", "export")); err != nil {
+	if _, err := held.VerifyWithOptions(pub2, "", WithRequiredEntitlements("api", "export")); err != nil {
 		t.Fatalf("held: error = %v", err)
+	}
+	// Exact, case-sensitive: a code that matches online only by case-folding
+	// is missing offline.
+	pro, pub3 := plainLicense(t, licSpec{entitlements: []string{"pro"}})
+	if _, err := pro.VerifyWithOptions(pub3, "", WithRequiredEntitlements("Pro")); !errors.Is(err, ErrEntitlementsMissing) {
+		t.Fatalf("\"Pro\" required, \"pro\" signed: error = %v, want ErrEntitlementsMissing", err)
 	}
 	_, err := held.VerifyWithOptions(pub2, "", WithRequiredEntitlements("api", "billing"))
 	if !errors.Is(err, ErrEntitlementsMissing) || !strings.Contains(err.Error(), "billing") {
@@ -521,5 +527,36 @@ func TestVerifyLicenseAndMachine_AppliesTheLicenceOptions(t *testing.T) {
 		WithRequireEncrypted(), WithClock(func() int64 { return verifyNow }))
 	if !errors.Is(err, ErrEncryptionRequired) {
 		t.Fatalf("error = %v, want ErrEncryptionRequired for both plain files", err)
+	}
+}
+
+func TestLicenseVerify_ProductAndPolicyAreCheckedBeforeExpiryAndState(t *testing.T) {
+	past := time.Unix(verifyNow-3600, 0).UTC().Format(time.RFC3339)
+	tests := []struct {
+		opt  VerifyOption
+		want error
+		name string
+		spec licSpec
+	}{
+		{name: "expired file, other product", spec: licSpec{exp: verifyNow - 3600}, opt: WithExpectedProductID("other"), want: ErrProductMismatch},
+		{name: "expired licence, other product", spec: licSpec{expiry: &past}, opt: WithExpectedProductID("other"), want: ErrProductMismatch},
+		{name: "suspended licence, other product", spec: licSpec{suspended: true}, opt: WithExpectedProductID("other"), want: ErrProductMismatch},
+		{name: "suspended licence, other policy", spec: licSpec{suspended: true}, opt: WithExpectedPolicyIDs("other"), want: ErrPolicyMismatch},
+		{name: "file from the future, other product", spec: licSpec{iat: verifyNow + 3600}, opt: WithExpectedProductID("other"), want: ErrProductMismatch},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			file, pub := plainLicense(t, tt.spec)
+			_, err := file.VerifyWithOptions(pub, "", tt.opt)
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("error = %v, want %v", err, tt.want)
+			}
+			var expired *ExpiredError
+			var sus *LicenseSuspendedError
+			var lexp *LicenseExpiredError
+			if errors.As(err, &expired) || errors.As(err, &sus) || errors.As(err, &lexp) {
+				t.Fatalf("error %v exposes the verified license; steps 1-6 must not", err)
+			}
+		})
 	}
 }

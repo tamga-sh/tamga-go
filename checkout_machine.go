@@ -371,6 +371,10 @@ func (f *MachineFile) payloadFrom(plaintext []byte, fingerprint string, cfg veri
 	}
 
 	attrs := payload.Data.Attributes
+	// TODO-MACH-IDS (contract revision 2026-12-01): license_id/policy_id are
+	// required only here — the pair helper, or an expectation that names one.
+	// Once the server-produced fixtures carry them, require them on every
+	// verified machine file; the contract's revision log will announce it.
 	if cfg.requireIDs || cfg.expectedLicenseID != "" || len(cfg.expectedPolicyIDs) > 0 {
 		if attrs.LicenseID == "" || attrs.PolicyID == "" {
 			return nil, fmt.Errorf("%w: the machine file carries no license_id/policy_id to check", ErrInvalidPayload)

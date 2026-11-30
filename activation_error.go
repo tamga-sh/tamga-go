@@ -1,19 +1,28 @@
 package tamga
 
 import (
+	"errors"
 	"fmt"
 )
 
+// ErrActivationRollbackFailed is the contract's ACTIVATION_ROLLBACK_FAILED: the
+// delete that undoes a rejected activation failed. Match it with errors.Is on
+// the error ActivateMachine returned; it is in the chain of every
+// *ActivationRejectedError whose RollbackErr is set.
+var ErrActivationRollbackFailed = errors.New("tamga: ACTIVATION_ROLLBACK_FAILED: the rollback delete of the rejected machine failed")
+
 // ActivationRejectedError is what ActivateMachine returns when the license is
 // not unconditionally valid for the new machine: any verdict other than VALID
-// — over-limit codes, SUSPENDED, EXPIRED, scope mismatches, and the
-// client-side PRODUCT_SCOPE_MISMATCH / POLICY_SCOPE_MISMATCH. The machine
-// ActivateMachine had just created is deleted before this is returned.
+// (HEARTBEAT_NOT_STARTED excepted, which keeps the machine) — over-limit
+// codes, SUSPENDED, EXPIRED, scope mismatches, and the client-side
+// PRODUCT_SCOPE_MISMATCH / POLICY_SCOPE_MISMATCH. The machine ActivateMachine
+// had just created is deleted before this is returned.
 //
 // If that rollback delete failed, RollbackErr says so (and the machine may
-// still hold a seat); the error chain then carries both failures, so
-// errors.Is/As reach the delete's *APIError as well. An over-limit Code
-// additionally matches ErrMachineOverLimit, as it always did.
+// still hold a seat); the error chain then carries both failures — it matches
+// ErrActivationRollbackFailed, and errors.Is/As reach the delete's *APIError
+// as well. An over-limit Code additionally matches ErrMachineOverLimit, as it
+// always did.
 type ActivationRejectedError struct {
 	// RollbackErr is the failure of the cleanup delete, nil when it worked.
 	RollbackErr error
@@ -42,7 +51,7 @@ func (e *ActivationRejectedError) Unwrap() []error {
 		chain = append(chain, ErrMachineOverLimit)
 	}
 	if e.RollbackErr != nil {
-		chain = append(chain, e.RollbackErr)
+		chain = append(chain, ErrActivationRollbackFailed, e.RollbackErr)
 	}
 	return chain
 }

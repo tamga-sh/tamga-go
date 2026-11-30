@@ -305,9 +305,12 @@ func (f *LicenseFile) Verify(pub ed25519.PublicKey, licenseKey string) (*License
 
 // VerifyWithOptions is Verify with caller-chosen checks (see VerifyOption).
 // The order is fixed and fail-closed: signature, encryption requirement,
-// decrypt/decode, payload shape, license-key comparison, exp/iat,
-// product/policy, license state, entitlements. Failures up to and including
-// the key comparison never expose the payload.
+// decrypt/decode, payload shape, license-key comparison, product/policy,
+// exp/iat, license state, entitlements. Failures up to and including the
+// product/policy check never expose the verified license or claims; the
+// file-exp, LICENSE_EXPIRED and LICENSE_SUSPENDED errors, which do carry them,
+// are raised only after that check passed — an expired file of another product
+// is ErrProductMismatch, not an expiry.
 //
 // Checks that are always on, whatever the options: a plain file whose signed
 // key differs from licenseKey is ErrLicenseKeyMismatch; an iat more than 60 s
@@ -398,8 +401,10 @@ func (f *LicenseFile) decodePlaintext(licenseKey string) ([]byte, error) {
 }
 
 // payloadFrom performs the post-signature checks — parsing the decoded
-// payload and enforcing the signed claims and the caller's options. Only ever
-// reached with plaintext whose signature has already been verified.
+// payload and enforcing the signed claims and the caller's options, in the
+// contract's fixed order: shape, plain-key compare, product/policy, exp/iat,
+// license state, entitlements. Only ever reached with plaintext whose
+// signature has already been verified.
 func (f *LicenseFile) payloadFrom(plaintext []byte, licenseKey string, cfg verifyConfig) (*LicensePayload, error) {
 	var payload dataPayload[License]
 	if err := json.Unmarshal(plaintext, &payload); err != nil {
@@ -423,6 +428,16 @@ func (f *LicenseFile) payloadFrom(plaintext []byte, licenseKey string, cfg verif
 		return nil, ErrLicenseKeyMismatch
 	}
 
+	// Steps 1-6 end here: nothing before this point returns the verified
+	// license or claims, so a file of another product or policy is refused
+	// without ever reaching a grace-period handler.
+	if cfg.expectedProductID != "" && !constantTimeEqual(attrs.ProductID, cfg.expectedProductID) {
+		return nil, ErrProductMismatch
+	}
+	if !policyAllowed(cfg.expectedPolicyIDs, attrs.PolicyID) {
+		return nil, ErrPolicyMismatch
+	}
+
 	result := &LicensePayload{Raw: append(json.RawMessage(nil), plaintext...), Data: payload.Data, Claims: *payload.Meta}
 	now := cfg.now(f.now)
 
@@ -438,13 +453,6 @@ func (f *LicenseFile) payloadFrom(plaintext []byte, licenseKey string, cfg verif
 	}
 	if cfg.requireExpiry && result.Claims.ExpiresAt == 0 {
 		return nil, ErrExpiryRequired
-	}
-
-	if cfg.expectedProductID != "" && !constantTimeEqual(attrs.ProductID, cfg.expectedProductID) {
-		return nil, ErrProductMismatch
-	}
-	if !policyAllowed(cfg.expectedPolicyIDs, attrs.PolicyID) {
-		return nil, ErrPolicyMismatch
 	}
 
 	if !cfg.skipStateCheck {

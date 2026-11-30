@@ -60,14 +60,25 @@ func main() {
 ```
 
 Better still, pin the whole client to the product once with `tamga.WithProductID(productID)`:
-every validation then carries `scope.product`, and the client re-checks the reply's `product_id`
-itself, so a server that silently drops the scope cannot pass another product's license.
+every scoped validation then carries `scope.product`, and the client re-checks the reply's
+`product_id` itself — failing **closed**: a reply for another product, or one that does not show
+its product at all, is `valid=false` with `PRODUCT_SCOPE_MISMATCH` (likewise `POLICY_SCOPE_MISMATCH`
+for a policy scope). A server that silently drops the scope therefore cannot pass another
+product's license.
+
+> **`QuickValidate` is not product-bound.** GET quick-validate takes no scope and replies with a
+> flat `{ts, valid, detail, code}` that names no product, so neither the pin nor the scope
+> assertion can apply to it. A pinned client, or any caller with a scope, must use `ValidateByID`.
+> The SDK does not refuse the call — that is your choice to make.
 
 Activating a machine is `ActivateMachine`, which creates the machine and then validates the
 license. On **any** verdict other than `VALID` — over a limit, `SUSPENDED`, `EXPIRED`, another
 product — it deletes the machine again and returns a `*tamga.ActivationRejectedError`; if that
-cleanup delete fails, the failure is carried in `RollbackErr` and stays reachable through
-`errors.Is`/`errors.As`:
+cleanup delete fails, the failure is carried in `RollbackErr`, the error matches
+`tamga.ErrActivationRollbackFailed`, and the delete's own error stays reachable through
+`errors.Is`/`errors.As`. The one exception is `HEARTBEAT_NOT_STARTED`: a machine created a moment
+ago cannot have pinged yet, so that verdict keeps the machine (check `meta.Code`) and you start
+the heartbeat:
 
 ```go
 machine, _, err := client.ActivateMachine(ctx, tamga.CreateMachineOptions{
@@ -382,10 +393,12 @@ copies to any machine, and a current server answers `422 ENCRYPTION_REQUIRED`
 `(*LicenseFile).VerifyWithOptions` checks the Ed25519 signature, decrypts if the file is
 encrypted, and enforces — in this fixed order — the encryption requirement, the payload shape
 (`policy_id` and `product_id` must be present), the license key (a plain file's signed key must
-equal yours: `ErrLicenseKeyMismatch`), the signed `exp` and `iat` (a file issued more than 60 s
-in the future is `ErrFileNotYetValid`, the signature of a rolled-back clock), your expected
-product and policies (`ErrProductMismatch`, `ErrPolicyMismatch`), the license's own state, and
-your required entitlements. `Verify` runs the same checks with the defaults.
+equal yours: `ErrLicenseKeyMismatch`), your expected product and policies (`ErrProductMismatch`,
+`ErrPolicyMismatch`), the signed `exp` and `iat` (a file issued more than 60 s in the future is
+`ErrFileNotYetValid`, the signature of a rolled-back clock), the license's own state, and your
+required entitlements. `Verify` runs the same checks with the defaults. Product and policy come
+**before** expiry and state on purpose: an expired or suspended file of another product is
+`ErrProductMismatch` and never reaches a grace-period handler.
 
 | Option | Default | Effect |
 |---|---|---|
@@ -394,12 +407,13 @@ your required entitlements. `Verify` runs the same checks with the defaults.
 | `WithRequireEncrypted()` | off — **set it** | plain file: `ErrEncryptionRequired` |
 | `WithRequireExpiry()` | off | no `exp`: `ErrExpiryRequired` |
 | `WithEnforceLicenseState(bool)` | **on** | suspended: `*LicenseSuspendedError`; expiry 60 s past: `*LicenseExpiredError` |
-| `WithRequiredEntitlements(codes...)` | none | `ErrEntitlementsMissing`, or `ErrEntitlementsUnavailable` if the payload has none |
+| `WithRequiredEntitlements(codes...)` | none | `ErrEntitlementsMissing`, or `ErrEntitlementsUnavailable` if the payload has none. **Exact, case-sensitive** match: the online server's `scope.entitlements` is case-insensitive, offline is not |
 | `WithClock(func() int64)` | system clock | the clock for every time check |
 
 `*LicenseSuspendedError`, `*LicenseExpiredError` and `*ExpiredError` carry the **verified**
-payload, so an application with a grace period can catch the error and keep reading the signed
-limits. The first two also match `ErrLicenseSuspended` / `ErrLicenseExpired` through `errors.Is`.
+payload — only because the signature, key, product and policy checks already passed — so an
+application with a grace period can catch the error and keep reading the signed limits.
+Everything earlier in the order returns an error that exposes no payload. The first two also match `ErrLicenseSuspended` / `ErrLicenseExpired` through `errors.Is`.
 `LicensePayload.Raw` keeps the verified JSON as signed, so a signed field this SDK does not
 model yet is never lost.
 
@@ -694,8 +708,13 @@ Every claim below is implemented at the cited location.
   or from https to http — net/http would otherwise forward `Tamga-OTP`, and `Authorization` on
   an https-to-http hop. Your own `CheckRedirect`, if any, still runs first.
 - **Signed validation replies** (`WithResponseSigning`, `response_signing.go`) are verified in a
-  fixed order — strict `Signature-Input`, nonce, content digest, signed path, signature, then
-  `|created − meta.ts| ≤ 60 s` — against the golden vectors in `testdata/hardening-vectors/`.
+  fixed order — the `Signature-Input` form, nonce, content digest, the signature base, signature,
+  then `|created − ts| ≤ 60 s` — against the 11 golden vectors in `testdata/hardening-vectors/`.
+  A request that sent a body (validate-key, validate) must be answered in the 5-component form
+  and the signature also covers the digest of the request body this client sent — recomputed
+  locally from the exact bytes, never read from the reply — so a relay cannot strip `scope`
+  members and forward the server's signed VALID of the unscoped call; a body-less request
+  (quick-validate) takes the 4-component form, and the wrong form in either direction is rejected.
   The local clock is not used; a reply that fails is never returned.
 
 `checkout_license.go`, `checkout_machine.go`, `proof.go`, and everything under
