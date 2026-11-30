@@ -367,7 +367,7 @@ func TestHeartbeatScheduler_KeepsPingingThroughConsecutiveDeadResponses(t *testi
 		n := served
 		mu.Unlock()
 		cancel()
-		<-runErr
+		t.Logf("scheduler Run returned: %v", <-runErr)
 		t.Fatalf("the scheduler served only %d ping(s); Run must keep pinging through all %d fixture responses, not stop on a status it did not expect", n, deadResponses)
 	}
 
@@ -445,7 +445,7 @@ func TestHeartbeatScheduler_TreatsPingNotFoundAsTheRowIsGoneSignal(t *testing.T)
 	case <-gone:
 	case <-time.After(5 * time.Second):
 		cancel()
-		<-runErr
+		t.Logf("scheduler Run returned: %v", <-runErr)
 		t.Fatal("a 404 from the ping never surfaced as ErrNotFound on the tick callback")
 	}
 

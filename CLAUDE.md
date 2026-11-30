@@ -25,7 +25,7 @@ on `golang.org/x/crypto`).
 
 ```
 tamga-go/
-├── go.mod                     # module github.com/tamga-sh/tamga-go, go 1.22
+├── go.mod                     # module github.com/tamga-sh/tamga-go, go 1.25.0
 ├── go.sum
 ├── doc.go                      # package doc comment + file map
 ├── client.go                   # Client struct, functional options, 429 retry/backoff
@@ -323,11 +323,12 @@ machine-file AES key (`internal/crypto/hkdf.go`) — has no stdlib implementatio
 change seems to need one, that's a signal to re-check whether stdlib already has it under a
 name that isn't obvious (e.g. `crypto/subtle` for constant-time comparisons).
 
-`golang.org/x/crypto` is pinned to **v0.33.0**, not latest — v0.34.0+ raises the module's own
-`go` directive to 1.23, which would force this SDK's minimum Go version up a full point release
-for no functional gain (HKDF's API hasn't changed). Bumping past v0.33.0 requires deliberately
-deciding to drop Go 1.22 support, not a routine dependency update; if Dependabot proposes it,
-don't merge it reflexively.
+`golang.org/x/crypto` is pinned to **v0.55.0**, the newest release whose own `go` directive
+(1.25.0) matches this module's. v0.56.0+ declares `go 1.26.0`, so bumping past v0.55.0 raises
+every consumer's minimum Go version and has to be a deliberate decision, not a routine
+Dependabot merge. (The module's floor was already raised from 1.22 to 1.25.0 by the v0.33.0 ->
+v0.55.0 bump in #21; README/CONTRIBUTING state the real floor.) The `toolchain` line in `go.mod`
+pins the patch toolchain CI and local builds use for stdlib fixes; it does not affect consumers.
 
 For context on how the sibling Tamga SDKs handle their own crypto dependency, each hand-written
 SDK has made — or will make — its own explicit, documented exception here rather than reaching

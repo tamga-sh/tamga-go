@@ -221,7 +221,7 @@ func (c *Client) ArtifactDownloadURL(ctx context.Context, artifactID string, opt
 	// presigned URL the 303 would have gone to.
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		location := resp.Header.Get("Location")
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyBytes)
 		_ = resp.Body.Close()
 		if location == "" {
 			return "", fmt.Errorf("tamga: download action answered %d with no Location header", resp.StatusCode)
@@ -233,7 +233,7 @@ func (c *Client) ArtifactDownloadURL(ctx context.Context, artifactID string, opt
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var env envelope[Artifact]
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &env); err != nil {
 		return "", fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	if env.Data.Attributes.RedirectURL == nil || *env.Data.Attributes.RedirectURL == "" {
@@ -288,7 +288,7 @@ func (c *Client) DownloadArtifact(ctx context.Context, artifactID string, opts D
 		// would only ever produce a synthetic UNKNOWN here. Report the
 		// status plainly and say where it came from — a presigned URL that
 		// has expired is the common case and it is not a Tamga error.
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, _ = io.CopyN(io.Discard, resp.Body, maxErrorBodyBytes)
 		_ = resp.Body.Close()
 		return nil, fmt.Errorf("tamga: artifact storage returned %d (the presigned URL may have expired)", resp.StatusCode)
 	}

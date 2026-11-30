@@ -2,7 +2,6 @@ package tamga
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 )
@@ -90,7 +89,7 @@ func (c *Client) Health(ctx context.Context) (*Health, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	var health Health
-	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &health); err != nil {
 		return nil, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return &health, nil

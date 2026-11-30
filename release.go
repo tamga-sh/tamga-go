@@ -178,7 +178,7 @@ func (c *Client) CheckUpgrade(ctx context.Context, opts UpgradeOptions) (*Releas
 		return nil, false, nil
 	}
 	var env envelope[Release]
-	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+	if err := decodeJSONLimited(resp.Body, maxResponseBodyBytes, &env); err != nil {
 		return nil, false, fmt.Errorf("tamga: decode response body: %w", err)
 	}
 	return &env.Data, true, nil
