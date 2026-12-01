@@ -221,6 +221,12 @@ var (
 	// patch servers signed anyway and stamped UnpublishedSigningKeyID into
 	// the file. Not retryable: an operator rotates a key in.
 	ErrSigningKeyMissing = &APIError{HTTPStatus: 422, Err: Error{Code: "SIGNING_KEY_MISSING"}}
+
+	// ErrBodyInvalid: the server refused a validation request body — an
+	// unknown member, a wrong type, invalid JSON or a missing JSON content
+	// type — with 422 BODY_INVALID (not 400). Like every sentinel here it
+	// matches on the code, never the status.
+	ErrBodyInvalid = &APIError{HTTPStatus: 422, Err: Error{Code: "BODY_INVALID"}}
 	// ErrSecretKeyMissing: token minting was refused because the account
 	// has no secret key configured. Same remedy class as
 	// ErrSigningKeyMissing — server-side configuration, never retryable.
