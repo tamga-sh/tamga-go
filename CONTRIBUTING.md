@@ -9,7 +9,7 @@ go mod download
 just check
 ```
 
-Requires Go 1.25+ and [`just`](https://github.com/casey/just). No external services are needed
+Requires Go 1.26+ and [`just`](https://github.com/casey/just). No external services are needed
 to build or run the test suite — this SDK talks to the Tamga API over plain HTTP and has no
 local infra dependency.
 

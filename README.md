@@ -21,7 +21,7 @@ The import path is the module path — there is no `pkg/` nesting, and the packa
 import "github.com/tamga-sh/tamga-go"
 ```
 
-Requires Go 1.25 or newer (the `go` directive in `go.mod`). The one
+Requires Go 1.26 or newer (the `go` directive in `go.mod`; Go 1.25 is end-of-life upstream). The one
 external dependency is `golang.org/x/crypto`, for HKDF.
 
 ## Quickstart
@@ -501,8 +501,9 @@ A **plain** machine file is not bound to a machine by its key the way an encrypt
 `Verify` compares the fingerprint you pass with the signed one (`ErrFingerprintMismatch`) — always
 on. `VerifyWithOptions` adds `WithRequireEncrypted`, `WithRequireExpiry`, `WithExpectedLicenseID`,
 `WithExpectedPolicyIDs` and `WithClock`. The machine's `license_id` and `policy_id` are modelled
-on `MachineAttributes`; a file from a server that predates them still verifies unless you ask for
-an expectation on them.
+on `MachineAttributes` and are **required on every verified machine file** at every entry point —
+absent is `ErrInvalidPayload`, never a pass. The server has signed both since 2026-09-06, so a
+machine file checked out before that date is now rejected: check it out again.
 
 To bind a license file and its machine file to each other, use `VerifyLicenseAndMachine` (see the
 [checklist](#secure-integration-checklist)): it requires the machine's `license_id` to be the
@@ -512,7 +513,8 @@ license's id (`ErrLicenseMismatch`) and the two `policy_id`s to agree (`ErrPolic
 `tamga.ParsePKIXPublicKey(der)` is re-exported for loading a key from an SPKI DER blob without
 importing `crypto/x509` yourself — but note that **the API does not publish every account key as
 SPKI**, so it is not a general-purpose loader. An ECDSA P-256 key is a raw 65-byte uncompressed
-SEC1 point (`0x04 || X || Y`) that no `crypto/x509` entry point can read; an RSA-2048 key may be
+SEC1 point (`0x04 || X || Y`) that no `crypto/x509` entry point can read (use
+`ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)`); an RSA-2048 key may be
 PKCS#1 `RSAPublicKey` DER (270 bytes) or SPKI (294 bytes) depending on the endpoint that served
 it; an Ed25519 key is the raw 32 bytes. `examples/checkout_machine/main.go::parsePublicKey`
 handles all four cases and is the copy-paste source.

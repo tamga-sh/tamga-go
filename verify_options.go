@@ -25,7 +25,11 @@ type verifyConfig struct {
 	requireEncrypted     bool
 	requireExpiry        bool
 	skipStateCheck       bool
-	requireIDs           bool
+	// legacyNoMachineIDs lets a machine file without license_id/policy_id
+	// verify. It is set only by a seam defined in a _test.go file, for the
+	// server-minted fixtures that predate the ids; nothing in the exported API
+	// sets it.
+	legacyNoMachineIDs bool
 }
 
 func newVerifyConfig(opts []VerifyOption) verifyConfig {
@@ -91,12 +95,6 @@ func WithRequiredEntitlements(codes ...string) VerifyOption {
 // server-supplied timestamp: the local clock is attacker-controlled.
 func WithClock(now func() int64) VerifyOption {
 	return func(c *verifyConfig) { c.clock = now }
-}
-
-// requireMachineIDs makes a machine file without license_id/policy_id a
-// payload error. Internal: set by VerifyLicenseAndMachine.
-func requireMachineIDs() VerifyOption {
-	return func(c *verifyConfig) { c.requireIDs = true }
 }
 
 func (c verifyConfig) now(fallback func() int64) int64 {

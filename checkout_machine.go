@@ -233,9 +233,10 @@ func (f *MachineFile) Verify(scheme LicenseScheme, pub crypto.PublicKey, license
 // Always on: when fingerprint is non-empty it must equal the signed
 // fingerprint (ErrFingerprintMismatch) — an encrypted file is bound to its
 // machine by its key, a plain one only by this comparison — and an iat more
-// than 60 s ahead of the clock is ErrFileNotYetValid. A file that carries no
-// license_id/policy_id still verifies unless an expectation names one (then
-// ErrInvalidPayload): files minted before the server signed them have none.
+// than 60 s ahead of the clock is ErrFileNotYetValid. A file without
+// license_id and policy_id is ErrInvalidPayload, at every verify entry point:
+// the server has signed both since 2026-09-06, so an older cached file must be
+// checked out again.
 func (f *MachineFile) VerifyWithOptions(scheme LicenseScheme, pub crypto.PublicKey, licenseKey, fingerprint string, opts ...VerifyOption) (*MachinePayload, error) {
 	cfg := newVerifyConfig(opts)
 	if scheme == SchemeRSA2048JWTRS256 {
@@ -371,14 +372,12 @@ func (f *MachineFile) payloadFrom(plaintext []byte, fingerprint string, cfg veri
 	}
 
 	attrs := payload.Data.Attributes
-	// TODO-MACH-IDS (contract revision 2026-12-01): license_id/policy_id are
-	// required only here — the pair helper, or an expectation that names one.
-	// Once the server-produced fixtures carry them, require them on every
-	// verified machine file; the contract's revision log will announce it.
-	if cfg.requireIDs || cfg.expectedLicenseID != "" || len(cfg.expectedPolicyIDs) > 0 {
-		if attrs.LicenseID == "" || attrs.PolicyID == "" {
-			return nil, fmt.Errorf("%w: the machine file carries no license_id/policy_id to check", ErrInvalidPayload)
-		}
+	// license_id and policy_id are required on EVERY verified machine file
+	// (the server signs MachineResource, which carries both since 2026-09-06):
+	// absent is a payload error, never a pass. Files minted before that date
+	// are rejected here and must be checked out again.
+	if !cfg.legacyNoMachineIDs && (attrs.LicenseID == "" || attrs.PolicyID == "") {
+		return nil, fmt.Errorf("%w: a signed machine file always carries license_id and policy_id (a file minted before 2026-09-06 does not: check it out again)", ErrInvalidPayload)
 	}
 
 	// A plain file is not bound to a machine by its key; compare.
@@ -592,9 +591,9 @@ func verifyMachineFileSignature(scheme LicenseScheme, pub crypto.PublicKey, mess
 //
 //   - An ECDSA P-256 account key is a raw 65-byte uncompressed SEC1 point
 //     (0x04 || X || Y), not a DER structure at all. This function cannot
-//     read it and neither can any other crypto/x509 entry point; build the
-//     *ecdsa.PublicKey directly from the coordinates instead (see
-//     examples/checkout_machine for the eight lines that does).
+//     read it and neither can any other crypto/x509 entry point; parse it
+//     with ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw) instead
+//     (see examples/checkout_machine).
 //   - An RSA-2048 account key may arrive as PKCS#1 RSAPublicKey DER (270
 //     bytes) or as SPKI (294 bytes), depending on which endpoint served it.
 //     Use x509.ParsePKCS1PublicKey for the first; only the second parses

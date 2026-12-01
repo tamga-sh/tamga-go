@@ -52,8 +52,7 @@ func VerifyLicenseAndMachine(licensePEM, machinePEM, licenseKey, fingerprint str
 	if err != nil {
 		return nil, err
 	}
-	machOpts := append(append([]VerifyOption(nil), opts...), requireMachineIDs())
-	mach, err := machFile.VerifyWithKeySetOptions(SchemeEd25519Sign, keys, licenseKey, fingerprint, machOpts...)
+	mach, err := machFile.VerifyWithKeySetOptions(SchemeEd25519Sign, keys, licenseKey, fingerprint, opts...)
 	if err != nil {
 		return nil, err
 	}

@@ -25,7 +25,7 @@ on `golang.org/x/crypto`).
 
 ```
 tamga-go/
-├── go.mod                     # module github.com/tamga-sh/tamga-go, go 1.25.0
+├── go.mod                     # module github.com/tamga-sh/tamga-go, go 1.26.0
 ├── go.sum
 ├── doc.go                      # package doc comment + file map
 ├── client.go                   # Client struct, functional options, 429 retry/backoff
@@ -328,10 +328,13 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   `QuickValidate` is flat and not product-bound (it is not rerouted for a pinned client); the
   scope assertion fails closed on 2xx replies; `ActivateMachine` keeps the machine on
   `HEARTBEAT_NOT_STARTED` and rolls back on every other non-VALID verdict. Plain `.machine` files are bound to a machine
-  only by the fingerprint compare. Real-server `.machine` fixtures predate `license_id` /
-  `policy_id`, so machine files without them verify unless an expectation names them (the pair
-  helper requires them). TODO-MACH-IDS: tighten to "required on every verified `.machine`" once
-  the server fixtures are regenerated and the contract's revision log says so.
+  only by the fingerprint compare. `license_id` and `policy_id`
+  are REQUIRED on every verified `.machine` at every entry point (absent => `ErrInvalidPayload`;
+  the server has signed both since 2026-09-06). The 12 server-minted fixtures predate them, so
+  they are used only for crypto-stage tests through the unexported test seam in
+  `machine_legacy_seam_test.go` ("legacy, no ids"); fully formed fixtures come from the test
+  signer. TODO: swap in server-regenerated fixtures when the API team supplies them, then delete
+  the seam.
 - **Redirects and body size.** Every API response is size-capped (`http_hardening.go`) and API
   calls refuse redirects to another host or from https to http; the artifact download path keeps
   its own `noRedirectClient`/credential-free fetch.
@@ -349,12 +352,14 @@ machine-file AES key (`internal/crypto/hkdf.go`) — has no stdlib implementatio
 change seems to need one, that's a signal to re-check whether stdlib already has it under a
 name that isn't obvious (e.g. `crypto/subtle` for constant-time comparisons).
 
-`golang.org/x/crypto` is pinned to **v0.55.0**, the newest release whose own `go` directive
-(1.25.0) matches this module's. v0.56.0+ declares `go 1.26.0`, so bumping past v0.55.0 raises
-every consumer's minimum Go version and has to be a deliberate decision, not a routine
-Dependabot merge. (The module's floor was already raised from 1.22 to 1.25.0 by the v0.33.0 ->
-v0.55.0 bump in #21; README/CONTRIBUTING state the real floor.) The `toolchain` line in `go.mod`
-pins the patch toolchain CI and local builds use for stdlib fixes; it does not affect consumers.
+`golang.org/x/crypto` is at **v0.59.0** (released; its `go` directive is 1.26.0, which is this
+module's floor — Go 1.25 is end-of-life upstream). v0.59.0 clears GO-2026-6355 and GO-2026-6354
+(`x/crypto/ssh`) and GO-2026-5932 (`openpgp`, whose fix first appeared as the pseudo-version
+v0.58.1-0.20261009181718-2f1f834330b2 and is in v0.59.0), as `govulncheck` confirms. The SDK
+imports only `hkdf`. A bump past a version whose `go` directive exceeds the module's raises every
+consumer's minimum Go version: decide it deliberately, never as a routine Dependabot merge. The
+`toolchain` line in `go.mod` pins the patch toolchain CI and local builds use for stdlib fixes; it
+does not affect consumers.
 
 For context on how the sibling Tamga SDKs handle their own crypto dependency, each hand-written
 SDK has made — or will make — its own explicit, documented exception here rather than reaching

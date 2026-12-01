@@ -340,6 +340,11 @@ type machSpec struct {
 	iat         int64
 	exp         int64
 	omitIDs     bool
+	// omitLicenseID / omitPolicyID drop just one of the two ids.
+	omitLicenseID bool
+	omitPolicyID  bool
+	// withRelationships fills owner_id / group_id / environment_id.
+	withRelationships bool
 }
 
 func (s machSpec) json() string {
@@ -360,8 +365,14 @@ func (s machSpec) json() string {
 		"heartbeat_status": "NOT_STARTED", "owner_id": nil, "group_id": nil, "environment_id": nil,
 		"metadata": map[string]any{}, "created": "2026-01-01T00:00:00Z", "updated": "2026-01-01T00:00:00Z",
 	}
-	if !s.omitIDs {
-		attrs["license_id"], attrs["policy_id"] = s.licenseID, s.policyID
+	if !s.omitIDs && !s.omitLicenseID {
+		attrs["license_id"] = s.licenseID
+	}
+	if !s.omitIDs && !s.omitPolicyID {
+		attrs["policy_id"] = s.policyID
+	}
+	if s.withRelationships {
+		attrs["owner_id"], attrs["group_id"], attrs["environment_id"] = "owner-1", "group-1", "env-1"
 	}
 	meta := map[string]any{"iat": s.iat, "jti": "jti-m", "kid": "kid-1"}
 	if s.exp != 0 {
@@ -444,16 +455,6 @@ func TestMachineVerify_Options(t *testing.T) {
 	}
 	if err := verify(WithExpectedPolicyIDs("other")); !errors.Is(err, ErrPolicyMismatch) {
 		t.Errorf("expected policy ids: %v", err)
-	}
-}
-
-func TestMachineVerify_ExpectedIDsNeedTheFileToCarryThem(t *testing.T) {
-	file, pub := plainMachine(t, machSpec{omitIDs: true})
-	if _, err := file.Verify(SchemeEd25519Sign, pub, "", testFP); err != nil {
-		t.Fatalf("a file with no ids still verifies when nothing is expected: %v", err)
-	}
-	if _, err := file.VerifyWithOptions(SchemeEd25519Sign, pub, "", testFP, WithExpectedLicenseID(testLicenseID)); !errors.Is(err, ErrInvalidPayload) {
-		t.Fatalf("expectation against a file without ids: error = %v, want ErrInvalidPayload", err)
 	}
 }
 
