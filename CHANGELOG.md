@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/tamga-sh/tamga-go/compare/v1.4.0...v1.4.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* signed replies ask for identity encoding; model BODY_INVALID ([#46](https://github.com/tamga-sh/tamga-go/issues/46)) ([e4a75aa](https://github.com/tamga-sh/tamga-go/commit/e4a75aa5fd334d143e5bb88ea4f0b8d42550babc))
+
 ## [1.4.0](https://github.com/tamga-sh/tamga-go/compare/v1.3.0...v1.4.0) (2026-12-01)
 
 
