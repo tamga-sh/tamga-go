@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.3.0](https://github.com/tamga-sh/tamga-go/compare/v1.2.7...v1.3.0) (2026-11-30)
+
+
+### Features
+
+* security hardening (product binding, signed responses, offline checks) ([#40](https://github.com/tamga-sh/tamga-go/issues/40)) ([0c61499](https://github.com/tamga-sh/tamga-go/commit/0c61499317cd439fb5b87bdce4e2fd07c91b29f5))
+
+
+### Bug Fixes
+
+* bound response bodies, refuse credential-leaking redirects, pin patched Go toolchain ([#39](https://github.com/tamga-sh/tamga-go/issues/39)) ([2461961](https://github.com/tamga-sh/tamga-go/commit/2461961af40e237c1eb5c84c948719749650711a))
+
 ## [1.2.7](https://github.com/tamga-sh/tamga-go/compare/v1.2.6...v1.2.7) (2026-09-12)
 
 
