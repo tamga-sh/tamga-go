@@ -25,11 +25,6 @@ type verifyConfig struct {
 	requireEncrypted     bool
 	requireExpiry        bool
 	skipStateCheck       bool
-	// legacyNoMachineIDs lets a machine file without license_id/policy_id
-	// verify. It is set only by a seam defined in a _test.go file, for the
-	// server-minted fixtures that predate the ids; nothing in the exported API
-	// sets it.
-	legacyNoMachineIDs bool
 }
 
 func newVerifyConfig(opts []VerifyOption) verifyConfig {

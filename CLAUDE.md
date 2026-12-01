@@ -303,10 +303,10 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   report an authentic file as forged. `(*MachineFile).VerifyWithKeySet` therefore refuses any
   scheme but `Ed25519Sign` up front with `ErrNoUsableSigningKey`. Those keys are never published
   and never rotated (`rotate_ed25519` is the only rotation), so the rotation defect cannot arise
-  for them anyway. ⚠️ Note the fixture manifest in `testdata/server-machine-file-fixtures/`
-  disagrees: its generator derived each `kid` from that file's own signing key, so the RSA and
-  ECDSA entries' `kid`s are not what a production checkout would carry. They still pin the hash
-  rule, which is all `signing_key_test.go` asserts from them.
+  for them anyway. The regenerated fixture set in `testdata/server-machine-file-fixtures/` shows
+  it: the RSA and ECDSA entries' `kid` is the account's Ed25519 key id, which differs from
+  `KeyID(public_key_b64)` of their own scheme key; only the Ed25519 entries pin the hash rule
+  (`signing_key_test.go`).
 - **Signed validation responses (RFC 9421 subset, Ed25519) ARE implemented** —
   `response_signing.go`, `WithResponseSigning`. The server contract is the 2026-11 hardening
   contract (Part A5, revised 2026-12-01 to bind the request body): the `Signature-Input` form is
@@ -330,11 +330,9 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   `HEARTBEAT_NOT_STARTED` and rolls back on every other non-VALID verdict. Plain `.machine` files are bound to a machine
   only by the fingerprint compare. `license_id` and `policy_id`
   are REQUIRED on every verified `.machine` at every entry point (absent => `ErrInvalidPayload`;
-  the server has signed both since 2026-09-06). The 12 server-minted fixtures predate them, so
-  they are used only for crypto-stage tests through the unexported test seam in
-  `machine_legacy_seam_test.go` ("legacy, no ids"); fully formed fixtures come from the test
-  signer. TODO: swap in server-regenerated fixtures when the API team supplies them, then delete
-  the seam.
+  the server has signed both since 2026-09-06). There is no seam that skips the requirement: the
+  server fixtures now carry the ids, and the public-API tests for absent ids use files from the
+  test signer (`machine_ids_test.go`).
 - **Redirects and body size.** Every API response is size-capped (`http_hardening.go`) and API
   calls refuse redirects to another host or from https to http; the artifact download path keeps
   its own `noRedirectClient`/credential-free fetch.
@@ -384,9 +382,12 @@ committing to it, the way this file's own note on `golang.org/x/crypto` pinning 
 - Table-driven tests are the house style (see `~/.claude/rules/testing.md` / `ecc:golang-testing`
   — RED/GREEN/REFACTOR, write the test before the implementation).
 - **Never generate a `.machine` fixture in this repo.** `testdata/server-machine-file-fixtures/`
-  holds certificates produced by the tamga-api server's own `encode_machine_file`, with a
-  `manifest.json` giving each one's `alg`, `scheme`, `public_key_b64`, `kid`, `license_key`,
-  `fingerprint` and `expired` flag. `machine_file_v2_test.go` **iterates that manifest** rather
+  holds certificates produced by the tamga-api server's own encoder and serializer (the
+  regenerated set of 2026-12-01; provenance README at
+  `docs/plans/2026-11-30-security-hardening/vectors/machine-files/README.md` in the workspace
+  root), with a `manifest.json` giving each one's `alg`, `scheme`, `public_key_b64`, `kid`,
+  `license_key`, `fingerprint`, `machine_id`, `license_id`, `policy_id` and `expired` flag. Copy a
+  regenerated set over as a WHOLE (files + manifest): every scheme group has its own keys. `machine_file_v2_test.go` **iterates that manifest** rather
   than naming files, so dropping a new fixture into the directory extends coverage with no code
   change — and that is the only supported way to add one. A self-generated fixture proves
   nothing: it reproduces whatever the verifier believes, which is exactly how the M1/M2/M3
@@ -394,8 +395,10 @@ committing to it, the way this file's own note on `golang.org/x/crypto` pinning 
   be opened. `testdata/pre_v2_selfgenerated_*.machine` are the retired self-generated files,
   kept only as negative fixtures for the `+v2` rule.
   Because the "valid" fixtures carry a real `exp` an hour after they were minted, the suite
-  drives `MachineFile.Now` explicitly instead of relying on the wall clock — epoch 0 when the
-  expiry check is not what is under test, an `exp`-relative timestamp when it is.
+  drives `MachineFile.Now` explicitly instead of relying on the wall clock — each fixture's own
+  `meta.iat` (`atIssue`) when expiry is not what is under test, an `exp`-relative timestamp when
+  it is. The "expired" fixtures have `exp` an hour BEFORE `iat`, so at `iat` they must come back
+  as `*ExpiredError` (see `verifyFixtureAtIssue`).
 - `checkout_license_test.go`, `checkout_machine_test.go`, and `proof_test.go` each carry a
   **negative regression test that is more important than its happy-path counterpart**: a test
   that deliberately reintroduces that file's central bug (signing over decoded bytes instead
