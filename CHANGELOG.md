@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/tamga-sh/tamga-go/compare/v1.3.0...v1.4.0) (2026-12-01)
+
+
+### Features
+
+* require license_id and policy_id on every verified machine file; Go 1.26 floor, x/crypto 0.59.0 ([#42](https://github.com/tamga-sh/tamga-go/issues/42)) ([433fbe2](https://github.com/tamga-sh/tamga-go/commit/433fbe23550ade8e3a5fc8f045b1194885cbd3ac))
+
 ## [1.3.0](https://github.com/tamga-sh/tamga-go/compare/v1.2.7...v1.3.0) (2026-11-30)
 
 
