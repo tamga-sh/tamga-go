@@ -76,8 +76,9 @@ just build   # go build ./...
 just check   # fmt-check + lint + test — run before opening a PR
 ```
 
-**`just check` is weaker than CI.** CI additionally runs the full Go 1.22/1.23 × ubuntu/macos/
-windows matrix (`-race` only on the ubuntu leg) and gates on `go-test-coverage@v2
+**`just check` is weaker than CI.** CI additionally runs the full floor/stable × ubuntu/macos/
+windows matrix (floor = the `go` directive, stable = newest stable Go, both under
+`GOTOOLCHAIN=local`; `-race` only on the ubuntu leg) and gates on `go-test-coverage@v2
 -fail-under=80` reading `coverage.out` — a locally green `just check` does not guarantee CI is
 green if you've only run one Go version or skipped `-race`.
 

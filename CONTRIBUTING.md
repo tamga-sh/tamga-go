@@ -31,7 +31,8 @@ See the [`justfile`](justfile) for exact recipe contents.
   (`feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`, `perf:`, `ci:`) — `release-please`
   derives the changelog and version bump from these.
 - `just check` must pass locally before requesting review. CI (`.github/workflows/ci.yml`) runs
-  the same lint/test/coverage gate across the Go 1.22/1.23 × ubuntu/macos/windows matrix, plus
+  the same lint/test/coverage gate across the floor/stable × ubuntu/macos/windows matrix ("floor" is the
+  `go` directive in `go.mod`, "stable" the newest stable Go), plus
   `-race` on the ubuntu leg and an 80% coverage floor via `go-test-coverage` — treat CI as
   authoritative, not `just check` alone, if the two ever disagree.
 - Sections implementing checkout or offline-proof cryptography
@@ -47,4 +48,4 @@ See the [`justfile`](justfile) for exact recipe contents.
 
 Branch protection should require the following job names from
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) before merge: the `test` job across all
-six matrix legs (`go-version` × `os`), plus the `golangci-lint` and `coverage` steps within it.
+six matrix legs (`floor`/`stable` × `os`: `test (floor, ubuntu-latest)`, `test (stable, macos-latest)`, ...), plus the `golangci-lint` and `coverage` steps within it.
