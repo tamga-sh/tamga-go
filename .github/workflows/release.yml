@@ -58,8 +58,9 @@ jobs:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
-    # A single curl; observed 7-8s including runner setup.
-    timeout-minutes: 10
+    # One request normally; up to ~10 minutes of bounded retries when the proxy
+    # has not seen the fresh tag yet (see the step below).
+    timeout-minutes: 20
     steps:
       # The Go module proxy indexes a new version on-demand, the first time
       # something asks it for that version — which normally means the very
@@ -74,8 +75,27 @@ jobs:
       # tags require the "v" prefix, and release-please's "go" release-type
       # already produces tags in that form.
       - name: Request version from proxy.golang.org
-        # curl here has no --max-time of its own, so an unresponsive
-        # proxy.golang.org would hang this step producing no output.
-        timeout-minutes: 10
+        # The proxy can answer 404 for a tag created seconds ago (v1.4.1: the
+        # request that failed this job was a 404 at +1s; the proxy served the
+        # version about 30 minutes later). So the request is retried a bounded
+        # number of times, and the step FAILS LOUDLY if the proxy never serves
+        # the version — nothing is ignored. Every curl has its own --max-time
+        # so an unresponsive proxy cannot hang the step.
+        timeout-minutes: 15
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          curl -fsSL "https://proxy.golang.org/github.com/tamga-sh/tamga-go/@v/${{ needs.release-please.outputs.tag_name }}.info"
+          url="https://proxy.golang.org/github.com/tamga-sh/tamga-go/@v/${TAG}.info"
+          attempts=20
+          for i in $(seq 1 "$attempts"); do
+            if curl -fsSL --max-time 30 "$url"; then
+              echo
+              exit 0
+            fi
+            echo "attempt $i/$attempts: proxy.golang.org does not serve ${TAG} yet" >&2
+            if [ "$i" -lt "$attempts" ]; then
+              sleep 30
+            fi
+          done
+          echo "::error::proxy.golang.org still does not serve ${TAG} after ${attempts} attempts" >&2
+          exit 1
