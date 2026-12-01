@@ -102,18 +102,30 @@ func TestKeyID_HashesTheBase64StringNotTheDecodedBytes(t *testing.T) {
 // against certificates the tamga-api server actually produced, independently
 // of testdata/signing-key-ids.json.
 //
-// ⚠️ It pins the HASH RULE only, not which key a real checkout names. The
-// fixture generator derived each file's kid from that file's own signing
-// key, including for the RSA and ECDSA fixtures; a real server derives it
-// from account.ed25519_public_key whatever scheme signed the bytes
-// (check_out_machine.rs:127). So a non-Ed25519 fixture's kid is not what a
-// production file would carry — it is still a genuine, server-computed
-// SHA-256-over-the-base64-string, which is the only thing asserted here.
+// The server derives every machine file's kid from the account's ED25519
+// public key whatever scheme signed the bytes (check_out_machine.rs:127). So:
+//   - for an Ed25519 fixture the signing key IS that key, and the manifest kid
+//     must equal KeyID(public_key_b64) — the hash rule pinned against a real
+//     server-computed value;
+//   - for an RSA/ECDSA fixture the manifest's public_key_b64 is the scheme's
+//     own key, not the account's Ed25519 key, which the manifest does not
+//     carry. The kid there must be a well-formed id and must NOT equal
+//     KeyID of the scheme key (it names a different key).
 func TestKeyID_MatchesTheKidsInServerIssuedFixtures(t *testing.T) {
 	for _, fx := range loadServerMachineFixtures(t) {
 		t.Run(fx.Name, func(t *testing.T) {
-			if got := KeyID(fx.PublicKeyB64); got != fx.KID {
-				t.Errorf("KeyID(public_key_b64) = %q, manifest kid = %q", got, fx.KID)
+			got := KeyID(fx.PublicKeyB64)
+			if fx.scheme(t) == SchemeEd25519Sign {
+				if got != fx.KID {
+					t.Errorf("KeyID(public_key_b64) = %q, manifest kid = %q", got, fx.KID)
+				}
+				return
+			}
+			if len(fx.KID) != 16 || strings.Trim(fx.KID, "0123456789abcdef") != "" {
+				t.Errorf("manifest kid = %q, want 16 lowercase hex characters", fx.KID)
+			}
+			if got == fx.KID {
+				t.Errorf("KeyID(%s key) = manifest kid %q: the kid must name the account's Ed25519 key, not the scheme key", fx.Scheme, got)
 			}
 		})
 	}

@@ -376,7 +376,7 @@ func (f *MachineFile) payloadFrom(plaintext []byte, fingerprint string, cfg veri
 	// (the server signs MachineResource, which carries both since 2026-09-06):
 	// absent is a payload error, never a pass. Files minted before that date
 	// are rejected here and must be checked out again.
-	if !cfg.legacyNoMachineIDs && (attrs.LicenseID == "" || attrs.PolicyID == "") {
+	if attrs.LicenseID == "" || attrs.PolicyID == "" {
 		return nil, fmt.Errorf("%w: a signed machine file always carries license_id and policy_id (a file minted before 2026-09-06 does not: check it out again)", ErrInvalidPayload)
 	}
 
