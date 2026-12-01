@@ -123,6 +123,10 @@ func (c *Client) sendValidation(ctx context.Context, method, path string, body a
 	if c.signing != nil {
 		nonce = c.newNonce()
 		req.Header.Set("Tamga-Accept-Signature", fmt.Sprintf(`algorithm="ed25519"; nonce="%s"`, nonce))
+		// A signed reply carries no content-coding and its digest is over the
+		// bytes as received. Setting Accept-Encoding ourselves stops net/http
+		// from adding gzip and transparently decompressing before we hash.
+		req.Header.Set("Accept-Encoding", "identity")
 		if sentBody, err = requestBodyBytes(req); err != nil {
 			return nil, err
 		}
@@ -238,6 +242,10 @@ func (s *responseSigning) verify(req *http.Request, resp *http.Response, body []
 			return ErrResponseSignatureMissing
 		}
 		return nil
+	}
+
+	if coding := resp.Header.Get("Content-Encoding"); coding != "" && !strings.EqualFold(coding, "identity") {
+		return signatureInvalid(stepContentDigest, "a signed reply must carry no content-coding")
 	}
 
 	bodyBound := len(sentBody) > 0

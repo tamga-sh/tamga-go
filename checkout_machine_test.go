@@ -181,7 +181,7 @@ func TestMachineFileVerify_RejectsPreV2SelfGeneratedFixtures(t *testing.T) {
 			}
 
 			unrelatedPub, _ := signForScheme(t, scheme, "unrelated")
-			_, err = file.verifyLegacy(scheme, unrelatedPub, "lic-abc123", "fp-abc123")
+			_, err = file.Verify(scheme, unrelatedPub, "lic-abc123", "fp-abc123")
 			if err == nil {
 				t.Fatalf("Verify() accepted a pre-v2 file (alg = %q)", file.Alg)
 			}
@@ -206,7 +206,7 @@ func TestMachineFileVerify_RejectsPayloadWithNoSignedClaims(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMachineFile() error = %v", err)
 	}
-	_, err = file.verifyLegacy(SchemeEd25519Sign, pub, "", "")
+	_, err = file.Verify(SchemeEd25519Sign, pub, "", "")
 	if !errors.Is(err, ErrMissingClaims) {
 		t.Fatalf("err = %v, want ErrMissingClaims", err)
 	}

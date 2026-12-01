@@ -717,7 +717,12 @@ Every claim below is implemented at the cited location.
   locally from the exact bytes, never read from the reply — so a relay cannot strip `scope`
   members and forward the server's signed VALID of the unscoped call; a body-less request
   (quick-validate) takes the 4-component form, and the wrong form in either direction is rejected.
-  The local clock is not used; a reply that fails is never returned.
+  The local clock is not used; a reply that fails is never returned. The client asks for
+  `Accept-Encoding: identity` on these calls (the digest is over the bytes as received) and refuses
+  a signed reply that carries a content-coding. Error replies are matched by their `code`, never by
+  status: `LICENSE_SUSPENDED`/`LICENSE_EXPIRED` map at 401 and 422, `BODY_INVALID` is 422
+  (`ErrBodyInvalid`), and `SIGNING_KEY_MISSING` (`ErrSigningKeyMissing`) surfaces as an error even
+  when `require` is false.
 
 `checkout_license.go`, `checkout_machine.go`, `proof.go`, and everything under
 `internal/crypto/` carry a mandatory security review before merge — see
