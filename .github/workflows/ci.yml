@@ -10,33 +10,53 @@ permissions:
 
 jobs:
   test:
-    name: test (go${{ matrix.go-version }}, ${{ matrix.os }})
+    # Two honest toolchains: "floor" is the module's own `go` directive (the
+    # oldest Go a consumer may build with) and "stable" is the newest stable
+    # release. The check names are test (floor|stable, <os>).
+    name: test (${{ matrix.go }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # The slowest leg of this matrix has been ~71s (go1.23/windows-latest);
-    # every other leg lands between 26s and 65s. 20 minutes is ~17x that, so
-    # it never trips on a slow runner, but a wedged toolchain download or
-    # network install is killed in 20 minutes instead of running out the
-    # 360-minute GitHub default.
+    # The slowest leg of this matrix has been ~71s; every other leg lands
+    # between 26s and 65s. 20 minutes is ~17x that, so it never trips on a slow
+    # runner, but a wedged toolchain download or network install is killed in
+    # 20 minutes instead of running out the 360-minute GitHub default.
     timeout-minutes: 20
+    env:
+      # go.mod carries a `toolchain` line (the patched release used for
+      # development). With the default GOTOOLCHAIN=auto the "floor" leg would
+      # silently switch to that newer toolchain and test nothing about the
+      # floor; `local` makes every leg build with exactly the Go that
+      # setup-go installed.
+      GOTOOLCHAIN: local
     strategy:
       fail-fast: false
       matrix:
-        go-version: ["1.22", "1.23"]
+        go: [floor, stable]
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # go-version-file reads the toolchain version from go.mod so it is
-      # declared once, not duplicated between go.mod and this matrix.
+      - name: Resolve Go version
+        id: gover
+        shell: bash
+        # floor: the `go` directive of go.mod, so it is declared once and
+        # cannot drift from this matrix. stable: whatever setup-go resolves
+        # "stable" to.
+        run: |
+          if [ "${{ matrix.go }}" = "floor" ]; then
+            echo "version=$(awk '/^go /{print $2; exit}' go.mod)" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=stable" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Go
         uses: actions/setup-go@v7
         # Downloads the Go toolchain; observed 9-31s, and it is the step most
         # likely to stall silently on a slow or unreachable mirror.
         timeout-minutes: 10
         with:
-          go-version-file: go.mod
+          go-version: ${{ steps.gover.outputs.version }}
 
       - name: Lint
         # v7, not v6: v6 only knows how to install golangci-lint v1.x
