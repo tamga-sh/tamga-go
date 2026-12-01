@@ -37,7 +37,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -138,11 +137,11 @@ func (fx serverMachineFixture) publicKey(t *testing.T) crypto.PublicKey {
 		if len(der) != 65 || der[0] != 0x04 {
 			t.Fatalf("fixture %q: ecdsa public key is not an uncompressed P-256 point (len=%d prefix=%#x)", fx.Name, len(der), der[0])
 		}
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(der[1:33]),
-			Y:     new(big.Int).SetBytes(der[33:65]),
+		pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), der)
+		if err != nil {
+			t.Fatalf("fixture %q: ecdsa public key: %v", fx.Name, err)
 		}
+		return pub
 	case SchemeRSA2048PKCS1Sign, SchemeRSA2048PKCS1PSSSign:
 		// The current fixtures carry a PKCS#1 RSAPublicKey DER (270 bytes
 		// for RSA-2048); the server's own key_material.rs documents the
@@ -212,7 +211,7 @@ func verifyFixtureAtIssue(t *testing.T, fx serverMachineFixture) *MachinePayload
 	file := fx.parse(t)
 	file.Now = atIssue()
 	licenseKey, fingerprint := fx.creds()
-	payload, err := file.Verify(fx.scheme(t), fx.publicKey(t), licenseKey, fingerprint)
+	payload, err := file.verifyLegacy(fx.scheme(t), fx.publicKey(t), licenseKey, fingerprint)
 	if fx.Expired {
 		var expired *ExpiredError
 		if !errors.As(err, &expired) || expired.Machine == nil {
@@ -330,7 +329,7 @@ func TestMachineFileVerify_ServerFixtures_ExpiryEnforced(t *testing.T) {
 			if !fx.Expired {
 				file := fx.parse(t)
 				file.Now = at(exp + clockSkewToleranceSeconds)
-				if _, edgeErr := file.Verify(scheme, pub, licenseKey, fingerprint); edgeErr != nil {
+				if _, edgeErr := file.verifyLegacy(scheme, pub, licenseKey, fingerprint); edgeErr != nil {
 					t.Errorf("Verify() at exp+%d error = %v, want success (skew tolerance)", clockSkewToleranceSeconds, edgeErr)
 				}
 			}
@@ -338,7 +337,7 @@ func TestMachineFileVerify_ServerFixtures_ExpiryEnforced(t *testing.T) {
 			// One second past it, expired.
 			file := fx.parse(t)
 			file.Now = at(exp + clockSkewToleranceSeconds + 1)
-			_, err := file.Verify(scheme, pub, licenseKey, fingerprint)
+			_, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint)
 			var expired *ExpiredError
 			if !errors.As(err, &expired) {
 				t.Fatalf("Verify() at exp+%d error = %v, want *ExpiredError", clockSkewToleranceSeconds+1, err)
@@ -359,7 +358,7 @@ func TestMachineFileVerify_ServerFixtures_ExpiryEnforced(t *testing.T) {
 			// its exp is permanently in the past.
 			if fx.Expired {
 				file = fx.parse(t)
-				_, err = file.Verify(scheme, pub, licenseKey, fingerprint)
+				_, err = file.verifyLegacy(scheme, pub, licenseKey, fingerprint)
 				if !errors.As(err, &expired) {
 					t.Errorf("Verify() on the real clock error = %v, want *ExpiredError", err)
 				}
@@ -394,31 +393,31 @@ func TestMachineFileVerify_ServerFixtures_EncryptedBindsToFingerprint(t *testing
 			}
 
 			file.Now = atIssue()
-			if _, err := file.Verify(scheme, pub, licenseKey, fingerprint); err != nil {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint); err != nil {
 				t.Fatalf("Verify() with correct credentials error = %v", err)
 			}
 
 			file = fx.parse(t)
 			file.Now = atIssue()
-			if _, err := file.Verify(scheme, pub, licenseKey, "wrong-fingerprint"); err == nil {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, "wrong-fingerprint"); err == nil {
 				t.Error("Verify() succeeded with the wrong fingerprint")
 			}
 
 			file = fx.parse(t)
 			file.Now = atIssue()
-			if _, err := file.Verify(scheme, pub, "WRONG-LICENSE-KEY", fingerprint); err == nil {
+			if _, err := file.verifyLegacy(scheme, pub, "WRONG-LICENSE-KEY", fingerprint); err == nil {
 				t.Error("Verify() succeeded with the wrong license key")
 			}
 
 			file = fx.parse(t)
 			file.Now = atIssue()
-			if _, err := file.Verify(scheme, pub, "", fingerprint); !errors.Is(err, ErrLicenseKeyRequired) {
+			if _, err := file.verifyLegacy(scheme, pub, "", fingerprint); !errors.Is(err, ErrLicenseKeyRequired) {
 				t.Errorf("Verify() with no license key error = %v, want ErrLicenseKeyRequired", err)
 			}
 
 			file = fx.parse(t)
 			file.Now = atIssue()
-			if _, err := file.Verify(scheme, pub, licenseKey, ""); !errors.Is(err, ErrFingerprintRequired) {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, ""); !errors.Is(err, ErrFingerprintRequired) {
 				t.Errorf("Verify() with no fingerprint error = %v, want ErrFingerprintRequired", err)
 			}
 		})
@@ -443,7 +442,7 @@ func TestMachineFileVerify_ServerFixtures_TamperedEncFailsSignatureFirst(t *test
 			file := fx.parse(t)
 			file.Now = atIssue()
 			file.Enc = flipOneBase64Char(t, file.Enc)
-			if _, err := file.Verify(scheme, pub, licenseKey, fingerprint); !errors.Is(err, ErrInvalidSignature) {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint); !errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("Verify() on a byte-flipped enc error = %v, want ErrInvalidSignature", err)
 			}
 
@@ -452,7 +451,7 @@ func TestMachineFileVerify_ServerFixtures_TamperedEncFailsSignatureFirst(t *test
 			file = fx.parse(t)
 			file.Now = atIssue()
 			file.Enc += "!!!not-base64!!!"
-			if _, err := file.Verify(scheme, pub, licenseKey, fingerprint); !errors.Is(err, ErrInvalidSignature) {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint); !errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("Verify() on a non-base64 enc error = %v, want ErrInvalidSignature (decode must not run before verification)", err)
 			}
 		})
@@ -499,7 +498,7 @@ func TestMachineFileVerify_ServerFixtures_RejectsNonV2Alg(t *testing.T) {
 				file := fx.parse(t)
 				file.Now = atIssue()
 				file.Alg = alg
-				_, err := file.Verify(scheme, pub, licenseKey, fingerprint)
+				_, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint)
 				if err == nil {
 					t.Errorf("Verify() accepted alg %q", alg)
 					continue
@@ -523,7 +522,7 @@ func TestMachineFileVerify_ServerFixtures_RejectsNonV2Alg(t *testing.T) {
 			file := fx.parse(t)
 			file.Now = atIssue()
 			file.Alg = "x" + fx.Alg
-			if _, err := file.Verify(scheme, pub, licenseKey, fingerprint); err == nil {
+			if _, err := file.verifyLegacy(scheme, pub, licenseKey, fingerprint); err == nil {
 				t.Errorf("Verify() accepted alg %q", file.Alg)
 			}
 		})
@@ -568,7 +567,7 @@ func TestMachineFileVerify_ServerFixtures_SchemeComesFromTheCaller(t *testing.T)
 
 			file := fx.parse(t)
 			file.Now = atIssue()
-			if _, err := file.Verify(SchemeRSA2048JWTRS256, pub, licenseKey, fingerprint); !errors.Is(err, ErrSchemeNotSupported) {
+			if _, err := file.verifyLegacy(SchemeRSA2048JWTRS256, pub, licenseKey, fingerprint); !errors.Is(err, ErrSchemeNotSupported) {
 				t.Errorf("Verify(JWT_RS256) error = %v, want ErrSchemeNotSupported", err)
 			}
 		})
@@ -602,7 +601,7 @@ func TestMachineFileVerify_ServerFixtures_WrongSchemeRejectedByCrossCheck(t *tes
 				}
 				file := fx.parse(t)
 				file.Now = atIssue()
-				if _, err := file.Verify(other, fx.publicKey(t), licenseKey, fingerprint); err == nil {
+				if _, err := file.verifyLegacy(other, fx.publicKey(t), licenseKey, fingerprint); err == nil {
 					t.Errorf("Verify() accepted scheme %s against a %q file", other, fx.Alg)
 				}
 			}

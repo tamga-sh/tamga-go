@@ -385,7 +385,7 @@ func TestMachineFileVerifyWithKeySet_ServerFixturesVerifyThroughAKeySet(t *testi
 			file.Now = atIssue()
 			licenseKey, fingerprint := fx.creds()
 
-			verified, err := file.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
+			verified, err := file.verifyWithKeySetLegacy(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
 			if err != nil {
 				t.Fatalf("VerifyWithKeySet() error = %v", err)
 			}
@@ -417,7 +417,7 @@ func TestMachineFileVerifyWithKeySet_UnknownKidOnARealServerFile(t *testing.T) {
 			// A key set that has not caught up with the account.
 			stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
 
-			_, err := file.VerifyWithKeySet(SchemeEd25519Sign, stale, licenseKey, fingerprint)
+			_, err := file.verifyWithKeySetLegacy(SchemeEd25519Sign, stale, licenseKey, fingerprint)
 			if !errors.Is(err, ErrUnknownSigningKey) {
 				t.Fatalf("error = %v, want ErrUnknownSigningKey", err)
 			}
@@ -456,7 +456,7 @@ func TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront(t *testi
 			licenseKey, fingerprint := fx.creds()
 			set := decoyKeySetAround(t, zeroKeyB64)
 
-			_, err := file.VerifyWithKeySet(scheme, set, licenseKey, fingerprint)
+			_, err := file.verifyWithKeySetLegacy(scheme, set, licenseKey, fingerprint)
 			if !errors.Is(err, ErrNoUsableSigningKey) {
 				t.Fatalf("error = %v, want ErrNoUsableSigningKey for scheme %s", err, scheme)
 			}
@@ -475,7 +475,7 @@ func TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront(t *testi
 
 func TestMachineFileVerifyWithKeySet_RejectsJWTRS256BeforeAnythingElse(t *testing.T) {
 	file := &MachineFile{Alg: "base64+rsa-sha256+v2", Enc: "x", Sig: "x", Now: atIssue()}
-	if _, err := file.VerifyWithKeySet(SchemeRSA2048JWTRS256, NewSigningKeySet(nil), "", ""); !errors.Is(err, ErrSchemeNotSupported) {
+	if _, err := file.verifyWithKeySetLegacy(SchemeRSA2048JWTRS256, NewSigningKeySet(nil), "", ""); !errors.Is(err, ErrSchemeNotSupported) {
 		t.Errorf("error = %v, want ErrSchemeNotSupported", err)
 	}
 }
@@ -485,7 +485,7 @@ func TestMachineFileVerifyWithKeySet_CrossChecksTheAlgSuffixAgainstScheme(t *tes
 	file := fx.parse(t)
 	file.Now = atIssue()
 	// Claim an ECDSA scheme for a file whose alg says ed25519.
-	_, err := file.VerifyWithKeySet(SchemeECDSAP256Sign, decoyKeySetAround(t, fx.PublicKeyB64), "", "")
+	_, err := file.verifyWithKeySetLegacy(SchemeECDSAP256Sign, decoyKeySetAround(t, fx.PublicKeyB64), "", "")
 	if err == nil || !strings.Contains(err.Error(), "alg suffix") {
 		t.Errorf("error = %v, want the alg-suffix cross-check to fire before key selection", err)
 	}
@@ -502,7 +502,7 @@ func TestMachineFileVerifyWithKeySet_EnforcesTheSignedExpClaim(t *testing.T) {
 			file := fx.parse(t)
 			// Wall-clock now: the fixture's exp is already in the past.
 			licenseKey, fingerprint := fx.creds()
-			_, err := file.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
+			_, err := file.verifyWithKeySetLegacy(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
 			var expired *ExpiredError
 			if !errors.As(err, &expired) {
 				t.Fatalf("error = %v, want *ExpiredError", err)
@@ -524,14 +524,14 @@ func TestMachineFileVerifyWithKeySet_AgreesWithVerifyOnTheHappyPath(t *testing.T
 
 			a := fx.parse(t)
 			a.Now = atIssue()
-			direct, err := a.Verify(SchemeEd25519Sign, fx.publicKey(t), licenseKey, fingerprint)
+			direct, err := a.verifyLegacy(SchemeEd25519Sign, fx.publicKey(t), licenseKey, fingerprint)
 			if err != nil {
 				t.Fatalf("Verify() error = %v", err)
 			}
 
 			b := fx.parse(t)
 			b.Now = atIssue()
-			viaSet, err := b.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
+			viaSet, err := b.verifyWithKeySetLegacy(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
 			if err != nil {
 				t.Fatalf("VerifyWithKeySet() error = %v", err)
 			}
@@ -598,13 +598,13 @@ func TestMachineFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(
 	held := signingKeyResource(KeyID(pubB64), ed25519Algorithm, pubB64, nil)
 	file := &MachineFile{Alg: "base64+ed25519+v2", Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
 
-	_, err := file.VerifyWithKeySet(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{held}), "", "")
+	_, err := file.verifyWithKeySetLegacy(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{held}), "", "")
 	if err == nil || errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want the post-verification base64 failure, never ErrInvalidSignature", err)
 	}
 
 	stranger := newRotatedKey(t, "")
-	_, err = file.VerifyWithKeySet(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{stranger.resource}), "", "")
+	_, err = file.verifyWithKeySetLegacy(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{stranger.resource}), "", "")
 	if !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want ErrInvalidSignature", err)
 	}

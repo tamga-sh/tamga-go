@@ -27,7 +27,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"math/big"
 
 	"github.com/tamga-sh/tamga-go"
 )
@@ -132,11 +131,8 @@ func parsePublicKey(scheme tamga.LicenseScheme, b64 string) (crypto.PublicKey, e
 		if len(raw) != 65 || raw[0] != 0x04 {
 			return nil, fmt.Errorf("expected a 65-byte uncompressed P-256 point (0x04 prefix), got %d bytes", len(raw))
 		}
-		return &ecdsa.PublicKey{
-			Curve: elliptic.P256(),
-			X:     new(big.Int).SetBytes(raw[1:33]),
-			Y:     new(big.Int).SetBytes(raw[33:65]),
-		}, nil
+		// ParseUncompressedPublicKey also validates that the point is on the curve.
+		return ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)
 	default:
 		return nil, fmt.Errorf("unsupported -scheme %q", scheme)
 	}
