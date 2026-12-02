@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/tamga-sh/tamga-go/compare/v1.4.1...v1.5.0) (2026-12-02)
+
+
+### Features
+
+* hardware fingerprint detection ([#49](https://github.com/tamga-sh/tamga-go/issues/49)) ([f75594a](https://github.com/tamga-sh/tamga-go/commit/f75594a4eda9d29b2045019237cf42d392c5021b))
+
 ## [1.4.1](https://github.com/tamga-sh/tamga-go/compare/v1.4.0...v1.4.1) (2026-12-01)
 
 
