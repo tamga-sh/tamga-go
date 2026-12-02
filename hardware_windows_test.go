@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 
 	"golang.org/x/sys/windows"
@@ -65,12 +64,12 @@ func TestWindowsReaderAgainstTheRealMachine(t *testing.T) {
 // diskFacts are structural, non-raw facts about the boot disk, gathered by the
 // test's own native calls (none of the SDK's readers). They say why the SDK
 // answered what it did: a disk that reports no serial has SerialNumberOffset 0.
-// String prints numbers and the stage only; the serial bytes are compared and
-// zeroed, never printed.
+// String prints numbers and the stage only; the descriptor bytes (raw) are
+// compared and zeroed, never printed.
 type diskFacts struct {
 	stage                                                                     string
 	drive                                                                     string
-	serial                                                                    []byte
+	raw                                                                       []byte
 	disk, extentCount, descriptorBytes, descriptorSize, serialOffset, busType uint32
 }
 
@@ -129,6 +128,7 @@ func windowsDiskFacts(t *testing.T) diskFacts {
 		return f
 	}
 	defer func() { clear(desc) }()
+	f.raw = append([]byte(nil), desc[:min(int(n), len(desc))]...)
 	f.descriptorBytes = n
 	f.descriptorSize = binary.LittleEndian.Uint32(desc[4:])
 	f.serialOffset = binary.LittleEndian.Uint32(desc[24:])
@@ -147,45 +147,19 @@ func windowsDiskFacts(t *testing.T) diskFacts {
 			f.stage = "unterminated"
 			break
 		}
-		f.serial = append([]byte(nil), desc[f.serialOffset:end]...)
 		f.stage = "present"
 	}
 	return f
 }
 
-// plainSerial is the contract's serial rule, written out again here so the
-// check does not lean on the code under test: trim the six ASCII whitespace
-// bytes, then printable ASCII only.
-func plainSerial(b []byte) (string, bool) {
-	s := strings.Trim(string(b), " \t\r\n\v\f")
-	if s == "" {
-		return "", false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] > 0x7e {
-			return "", false
-		}
-	}
-	return s, true
-}
-
-func listedPlaceholder(v string) bool {
-	switch strings.ToLower(v) {
-	case "none", "not specified", "not settable", "not applicable", "n/a", "default string",
-		"to be filled by o.e.m.", "system serial number", "chassis serial number", "base board serial number",
-		"0", "123456789", "0123456789":
-		return true
-	}
-	return strings.Count(v, v[:1]) == len(v)
-}
-
 // TestWindowsBootDiskSerialMatchesTheDescriptor holds the SDK to what the
-// disk really reports. A virtual disk may or may not carry a serial, so the
-// answer is not fixed: it must be a value that is the hash of the serial the
-// test's own query sees, or missing because that query shows
-// SerialNumberOffset 0 (or a placeholder because it shows one). Anything else
-// is a bug. Remaining limit: a wrong "missing" on a host whose disk reports
-// offset 0 is invisible on that host.
+// disk really reports. A virtual disk may or may not carry a serial, and a
+// descriptor can be unusable in several ways the contract names, so the
+// expected answer is derived from the descriptor bytes by the independent
+// oracle (hardware_oracle_test.go): a value that is the hash of the serial the
+// test's own query sees, missing, or a placeholder; the SDK must say the same.
+// Remaining limit: a wrong "missing" on a host whose disk has no usable serial
+// in a way the oracle shares a misreading of is invisible on that host.
 func TestWindowsBootDiskSerialMatchesTheDescriptor(t *testing.T) {
 	const ns = "123e4567-e89b-42d3-a456-426614174000"
 	detect := func() (HardwareFingerprint, Reason) {
@@ -201,15 +175,24 @@ func TestWindowsBootDiskSerialMatchesTheDescriptor(t *testing.T) {
 	}
 
 	before := windowsDiskFacts(t)
-	defer clear(before.serial)
+	defer clear(before.raw)
 	t.Logf("windows boot disk facts: %s", before)
 	fp, reason := detect()
-	serial, usable := plainSerial(before.serial)
 
-	switch reason {
-	case "":
-		if before.stage != "present" || !usable || listedPlaceholder(serial) {
-			t.Fatalf("boot-disk-serial was read but the descriptor shows stage=%s usable=%v", before.stage, usable)
+	if before.raw == nil {
+		// The test's own query did not complete, so no expectation can be
+		// derived; the SDK must not claim a value or a placeholder either.
+		if reason == "" || reason == ReasonPlaceholder {
+			t.Fatalf("the descriptor could not be read (%s) but the SDK answered %q", before.stage, reason)
+		}
+		t.Logf("descriptor query unavailable (%s); SDK answered %s", before.stage, reason)
+		return
+	}
+	outcome, serial := oracleDescriptor(before.raw)
+	switch outcome {
+	case outcomeValue:
+		if reason != "" {
+			t.Fatalf("the descriptor holds a usable serial but the SDK answered %q (facts: %s)", reason, before)
 		}
 		want, err := CanonicalFingerprint(
 			FingerprintComponent{Label: "scheme", Value: "tamga-hw-v1"},
@@ -223,17 +206,16 @@ func TestWindowsBootDiskSerialMatchesTheDescriptor(t *testing.T) {
 		if fp.Value() != want {
 			t.Fatal("the SDK's boot-disk-serial fingerprint is not the hash of the serial the descriptor holds")
 		}
-	case ReasonMissing:
-		if before.stage != "serial-offset-zero" {
-			t.Fatalf("boot-disk-serial is missing but the descriptor stage is %s, not serial-offset-zero", before.stage)
+	case outcomeMissing:
+		if reason != ReasonMissing {
+			t.Fatalf("the descriptor has no usable serial (%s) so the answer must be missing, got %q", before, reason)
 		}
-	case ReasonPlaceholder:
-		if before.stage != "present" || !usable || !listedPlaceholder(serial) {
-			t.Fatalf("boot-disk-serial is a placeholder but the descriptor shows stage=%s", before.stage)
+	case outcomePlaceholder:
+		if reason != ReasonPlaceholder {
+			t.Fatalf("the descriptor's serial is a listed placeholder so the answer must be placeholder, got %q", reason)
 		}
-	default:
-		t.Fatalf("boot-disk-serial answered %q, which no disk state explains (facts: %s)", reason, before)
 	}
+	clear([]byte(serial))
 
 	// One machine must not flip within a process: repeated reads give one
 	// answer, and the facts do not change.
@@ -244,7 +226,7 @@ func TestWindowsBootDiskSerialMatchesTheDescriptor(t *testing.T) {
 		}
 	}
 	after := windowsDiskFacts(t)
-	defer clear(after.serial)
+	defer clear(after.raw)
 	if after.String() != before.String() {
 		t.Fatalf("the boot disk facts changed within one process:\n before %s\n after  %s", before, after)
 	}
