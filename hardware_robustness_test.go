@@ -358,3 +358,53 @@ func TestStampIsBoundToTheFingerprintItDescribes(t *testing.T) {
 		}
 	})
 }
+
+// restamped must work on a copy: a caller who dropped the entry from their own
+// non-nil map must not find it written back into that map.
+func TestRestampDoesNotWriteIntoTheCallersMetadataMap(t *testing.T) {
+	c, bodies, _ := capturingClient(t)
+	hw := HardwareFingerprint{value: strings.Repeat("a", 64), source: SourceBootDiskSerial, strength: StrengthHardware}
+	opts, err := CreateMachineOptions{LicenseID: "lic", Metadata: map[string]any{"team": "x"}}.WithFingerprint(hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(opts.Metadata, "fingerprint")
+	callers := opts.Metadata
+	if _, err := c.CreateMachine(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, written := callers["fingerprint"]; written || len(callers) != 1 {
+		t.Fatalf("the caller's map was written to: %v", callers)
+	}
+	if got := sentMetadata(t, (*bodies)[0]); !reflect.DeepEqual(got["fingerprint"], hw.Metadata()["fingerprint"]) || got["team"] != "x" {
+		t.Fatalf("sent metadata = %v", got)
+	}
+}
+
+// An unreadable (mode 000) udev file is an existing candidate that failed with
+// permission-denied; with no NVMe serial behind it that is the reason reported.
+func TestUnreadableUdevFileReportsPermissionDenied(t *testing.T) {
+	skipWithoutColonFiles(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-000 files")
+	}
+	r := bootDiskTree(t, "28 1 8:1 / / rw - ext4 /dev/root rw\n", map[string]string{"run/udev/data/b8:0": "E:ID_SERIAL_SHORT=HIDDEN-SERIAL\n"})
+	udev := filepath.Join(r.roots.run, "udev", "data", "b8:0")
+	if err := os.Chmod(udev, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(udev, 0o600) })
+	if v, f := r.read(SourceBootDiskSerial); v != "" || f.reason != ReasonPermissionDenied {
+		t.Fatalf("got (%q, %q), want permission-denied", v, f.reason)
+	}
+	// With an NVMe serial behind it the fallback still reaches it.
+	if err := os.MkdirAll(filepath.Join(r.roots.sys, "class", "nvme", "nvme0"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.roots.sys, "class", "nvme", "nvme0", "serial"), []byte("NVME-AFTER-DENIED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, f := r.read(SourceBootDiskSerial); f.reason != "" || v != "NVME-AFTER-DENIED" {
+		t.Fatalf("got (%q, %q), want the NVMe serial", v, f.reason)
+	}
+}

@@ -188,8 +188,8 @@ type CreateMachineOptions struct {
 	Hostname    *string
 	Platform    *string
 	Cores       *int32
-	Memory      *int64
-	Disk        *int64
+	Memory      *int64 // megabytes, not bytes
+	Disk        *int64 // megabytes, not bytes
 	Metadata    map[string]any
 	stamp       *fingerprintStamp
 	Fingerprint string

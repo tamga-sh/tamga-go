@@ -50,7 +50,7 @@ linters:
       # pointers). Every unsafe block carries a SAFETY comment.
       # Revisit when golang.org/x/sys gains a GetSystemFirmwareTable wrapper
       # or a typed GetAdaptersAddresses API.
-      - path: hardware_windows\.go
+      - path: ^hardware_windows\.go$
         linters:
           - gosec
         text: "G103"
