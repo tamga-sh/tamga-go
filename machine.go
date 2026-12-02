@@ -191,12 +191,22 @@ type CreateMachineOptions struct {
 	Memory      *int64 // megabytes, not bytes
 	Disk        *int64 // megabytes, not bytes
 	Metadata    map[string]any
+	stamp       *fingerprintStamp
 	Fingerprint string
 	LicenseID   string
 }
 
 // CreateMachine registers a machine against a license.
 // POST /v1/accounts/{account_id}/machines.
+//
+// The SDK records how the fingerprint was produced in metadata.fingerprint.
+// A plain Fingerprint string is stamped {"scheme": "custom"}; a fingerprint
+// applied with WithFingerprint carries its own entry. The key "fingerprint"
+// is therefore reserved: Metadata that already holds it (any value, null
+// included) is refused with ErrReservedMetadataKey before any request is
+// sent. This is a behaviour change from earlier versions, which sent the
+// caller's Metadata untouched. ActivateMachine and
+// ActivateMachineIdempotent go through this method and behave the same.
 //
 // Unique per (account_id, license_id, fingerprint) — a duplicate
 // fingerprint on the same license fails with an error matching
@@ -221,6 +231,10 @@ type CreateMachineOptions struct {
 // re-activation of an already-registered fingerprint reports
 // FINGERPRINT_TAKEN rather than a misleading limit error.
 func (c *Client) CreateMachine(ctx context.Context, opts CreateMachineOptions) (*Machine, error) {
+	opts, err := opts.stampedForCreate()
+	if err != nil {
+		return nil, err
+	}
 	metadata := opts.Metadata
 	if metadata == nil {
 		metadata = map[string]any{}
