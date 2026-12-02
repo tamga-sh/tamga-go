@@ -3,7 +3,9 @@ package tamga
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
 	"regexp"
 	"strings"
@@ -435,5 +437,113 @@ func TestStorageDescriptorSerial(t *testing.T) {
 	}
 	if got := storageDescriptorSize([]byte{0, 0, 0, 0, 8, 1, 0, 0}); got != 264 {
 		t.Errorf("storageDescriptorSize = %d", got)
+	}
+}
+
+func capturingClient(t *testing.T) (c *Client, bodies *[]map[string]any, requests *int) {
+	t.Helper()
+	var got []map[string]any
+	var n int
+	c, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		n++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		got = append(got, body)
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		_, _ = w.Write([]byte(`{"data":` + representativeMachineJSON + `}`))
+	})
+	t.Cleanup(closeFn)
+	return c, &got, &n
+}
+
+func sentMetadata(t *testing.T, body map[string]any) map[string]any {
+	t.Helper()
+	attrs := body["data"].(map[string]any)["attributes"].(map[string]any)
+	return attrs["metadata"].(map[string]any)
+}
+
+func TestCreateMachineStampsACustomFingerprint(t *testing.T) {
+	c, bodies, _ := capturingClient(t)
+	_, err := c.CreateMachine(context.Background(), CreateMachineOptions{
+		Fingerprint: "fp-1", LicenseID: "lic", Metadata: map[string]any{"env": "prod"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := sentMetadata(t, (*bodies)[0])
+	if !reflect.DeepEqual(md["fingerprint"], map[string]any{"scheme": "custom"}) || md["env"] != "prod" {
+		t.Fatalf("metadata = %v", md)
+	}
+}
+
+func TestCreateMachineRefusesTheReservedKeyBeforeAnyRequest(t *testing.T) {
+	for _, value := range []any{"mine", nil, map[string]any{"scheme": "x"}} {
+		c, _, requests := capturingClient(t)
+		opts := CreateMachineOptions{Fingerprint: "fp", LicenseID: "lic", Metadata: map[string]any{"fingerprint": value}}
+		if _, err := c.CreateMachine(context.Background(), opts); !errors.Is(err, ErrReservedMetadataKey) {
+			t.Errorf("CreateMachine(%v): err = %v", value, err)
+		}
+		if _, _, err := c.ActivateMachine(context.Background(), opts, nil); !errors.Is(err, ErrReservedMetadataKey) {
+			t.Errorf("ActivateMachine(%v): err = %v", value, err)
+		}
+		if _, _, err := c.ActivateMachineIdempotent(context.Background(), opts, nil); !errors.Is(err, ErrReservedMetadataKey) {
+			t.Errorf("ActivateMachineIdempotent(%v): err = %v", value, err)
+		}
+		if *requests != 0 {
+			t.Errorf("%v: %d request(s) were sent", value, *requests)
+		}
+	}
+}
+
+func TestCreateMachineKeepsLookalikeMetadataKeys(t *testing.T) {
+	c, bodies, _ := capturingClient(t)
+	md := map[string]any{"Fingerprint": 1.0, "fingerprints": 2.0, "nested": map[string]any{"fingerprint": 3.0}}
+	if _, err := c.CreateMachine(context.Background(), CreateMachineOptions{Fingerprint: "fp", LicenseID: "lic", Metadata: md}); err != nil {
+		t.Fatal(err)
+	}
+	sent := sentMetadata(t, (*bodies)[0])
+	for _, k := range []string{"Fingerprint", "fingerprints", "nested"} {
+		if !reflect.DeepEqual(sent[k], md[k]) {
+			t.Errorf("key %q = %v, want %v", k, sent[k], md[k])
+		}
+	}
+}
+
+func TestWithFingerprintOptionsAreSentWithTheirOwnStamp(t *testing.T) {
+	c, bodies, _ := capturingClient(t)
+	fp := HardwareFingerprint{value: strings.Repeat("c", 64), source: SourceBootDiskSerial, strength: StrengthHardware}
+	// The activation's validate step fails in this stub; only the create body matters.
+	_, _, _ = c.ActivateMachineWith(context.Background(), fp, CreateMachineOptions{LicenseID: "lic"}, nil)
+	if len(*bodies) == 0 {
+		t.Fatal("no request was sent")
+	}
+	md := sentMetadata(t, (*bodies)[0])
+	if !reflect.DeepEqual(md["fingerprint"], fp.Metadata()["fingerprint"]) {
+		t.Fatalf("metadata = %v", md)
+	}
+	opts, err := CreateMachineOptions{LicenseID: "lic"}.WithFingerprint(fp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateMachine(context.Background(), opts); err != nil {
+		t.Fatalf("CreateMachine(WithFingerprint(...)) error = %v", err)
+	}
+	if got := sentMetadata(t, (*bodies)[len(*bodies)-1]); !reflect.DeepEqual(got["fingerprint"], fp.Metadata()["fingerprint"]) {
+		t.Fatalf("metadata = %v", got)
+	}
+}
+
+func TestDetectWithNothingToTryReportsNotOnThisPlatform(t *testing.T) {
+	r := &fakeReader{}
+	_, err := detectorWith(r).Detect()
+	var none *NoUsableSourceError
+	if !errors.As(err, &none) || !errors.Is(err, ErrNoUsableSource) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(none.Tried) != 0 || none.Reason != ReasonNotOnThisPlatform || len(r.asked) != 0 {
+		t.Fatalf("Tried = %v, Reason = %q, asked = %v", none.Tried, none.Reason, r.asked)
+	}
+	if !strings.Contains(err.Error(), "not-on-this-platform") {
+		t.Fatalf("message %q", err.Error())
 	}
 }

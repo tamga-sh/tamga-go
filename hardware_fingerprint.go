@@ -141,14 +141,24 @@ func (f SourceFailure) String() string {
 }
 
 // NoUsableSourceError is returned by Detector.Detect when every source that
-// was tried failed. Tried lists each one, in order, with its reason. The
-// message never contains a value read from the machine.
+// was tried failed. Tried lists each one, in the order tried, with its
+// reason. When there was nothing to try (a platform with no hardware source)
+// Tried is empty and Reason is ReasonNotOnThisPlatform; otherwise Reason is
+// empty. The message never contains a value read from the machine.
 type NoUsableSourceError struct {
-	Tried []SourceFailure
+	Reason Reason
+	Tried  []SourceFailure
 }
 
 // Error implements error.
 func (e *NoUsableSourceError) Error() string {
+	if len(e.Tried) == 0 {
+		reason := e.Reason
+		if reason == "" {
+			reason = ReasonNotOnThisPlatform
+		}
+		return ErrNoUsableSource.Error() + " (" + string(reason) + ")"
+	}
 	parts := make([]string, len(e.Tried))
 	for i, f := range e.Tried {
 		parts[i] = f.String()
@@ -245,6 +255,28 @@ func (opts CreateMachineOptions) WithFingerprint(fp FingerprintInput) (CreateMac
 	merged[metadataFingerprintKey] = described[metadataFingerprintKey]
 	opts.Metadata = merged
 	opts.Fingerprint = value
+	opts.stamped = true
+	return opts, nil
+}
+
+// stampedForCreate is what CreateMachine applies to every request: options
+// that went through WithFingerprint are returned as they are; a plain string
+// fingerprint is stamped {"scheme": "custom"} and a caller's own
+// "fingerprint" metadata key is refused.
+func (opts CreateMachineOptions) stampedForCreate() (CreateMachineOptions, error) {
+	if opts.stamped {
+		return opts, nil
+	}
+	if _, reserved := opts.Metadata[metadataFingerprintKey]; reserved {
+		return opts, ErrReservedMetadataKey
+	}
+	merged := make(map[string]any, len(opts.Metadata)+1)
+	for k, v := range opts.Metadata {
+		merged[k] = v
+	}
+	_, described := CustomFingerprint(opts.Fingerprint).fingerprintInput()
+	merged[metadataFingerprintKey] = described[metadataFingerprintKey]
+	opts.Metadata = merged
 	return opts, nil
 }
 
@@ -338,6 +370,9 @@ func (d Detector) Detect() (HardwareFingerprint, error) {
 			continue
 		}
 		return HardwareFingerprint{value: hash, source: src, strength: src.Strength()}, nil
+	}
+	if len(tried) == 0 {
+		return HardwareFingerprint{}, &NoUsableSourceError{Reason: ReasonNotOnThisPlatform, Tried: tried}
 	}
 	return HardwareFingerprint{}, &NoUsableSourceError{Tried: tried}
 }

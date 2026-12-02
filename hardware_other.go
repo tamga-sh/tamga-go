@@ -2,8 +2,9 @@
 
 package tamga
 
-// unsupportedReader serves platforms with no hardware reader: every source
-// reports not-on-this-platform.
+// unsupportedReader serves platforms with no hardware reader: the default
+// order is empty, so nothing is tried and Detect reports not-on-this-platform
+// itself; a pinned source reports not-on-this-platform.
 type unsupportedReader struct{}
 
 func (unsupportedReader) read(Source) (string, readFailure) {
@@ -11,5 +12,5 @@ func (unsupportedReader) read(Source) (string, readFailure) {
 }
 
 func platformReader() (hardwareReader, []Source) {
-	return unsupportedReader{}, []Source{SourceBootDiskSerial, SourcePermanentMAC}
+	return unsupportedReader{}, nil
 }

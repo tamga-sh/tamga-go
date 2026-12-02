@@ -347,12 +347,13 @@ lowercase hyphenated form; a slug is refused (`ErrInvalidNamespace`).
 | `smbios-serial` | `hardware` | Windows: system then baseboard serial. macOS: `IOPlatformSerialNumber`. Linux: pinned only | Linux: yes |
 | `platform-uuid` | `hardware` | macOS `IOPlatformUUID` | no |
 | `boot-disk-serial` | `hardware` | Linux: udev data or `/sys/class/nvme`. Windows: storage query on the system volume's disk | no |
-| `permanent-mac` | `hardware-weak` | First physical NIC with a permanent address | no |
+| `permanent-mac` | `hardware-weak` | Linux: first physical NIC with a permanent address. Windows: first Ethernet or Wi-Fi adapter by adapter GUID | no |
 | `os-machine-id` | `os-install` | Linux `/etc/machine-id`, Windows `MachineGuid` | no |
 
 Default order: Windows `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`,
 `permanent-mac`; macOS `platform-uuid`, `smbios-serial`; Linux `boot-disk-serial`,
-`permanent-mac`. The first usable source wins. Any other OS fails with `not-on-this-platform`.
+`permanent-mac`. The first usable source wins. On any other OS nothing is tried and `Detect`
+returns a `*NoUsableSourceError` with an empty `Tried` list and `Reason` `not-on-this-platform`.
 
 - **Root Linux services:** the default order never depends on privilege, so a root run and a
   user run give the same value. A service that runs as root and wants the firmware UUID pins it:
@@ -375,6 +376,36 @@ Default order: Windows `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`
   the hot path, or from its own goroutine.
 - **What it does not protect against:** a patched binary can send any string. The server only
   flags a fingerprint below the policy minimum; it does not refuse one.
+
+- **Windows virtual adapters.** Hyper-V, VMware and TAP adapters report themselves as Ethernet and
+  may be the one selected. `permanent-mac` is `hardware-weak` by design; prefer a stronger source.
+
+### Adopting detection on an installed base
+
+Nothing here changes a fingerprint that is already registered. The one way to break an existing
+activation is to start sending a *different value* for a machine that is already activated: the
+server then sees a new machine, takes a second seat, and a full license answers
+`MACHINE_LIMIT_EXCEEDED`.
+
+1. **Existing installs keep their stored fingerprint.** Do not replace it with `Detect()` output on
+   upgrade. Persist the fingerprint you activated with, and reuse it.
+2. **Use `Detect()` for new activations only.**
+3. **To migrate an installed base** (for example to close the cloning hole for machines already in
+   the field), activate the new fingerprint first and delete the old machine after it succeeds, so
+   the license never drops to zero seats. This briefly needs one free seat: raise the overage
+   allowance or release a seat beforehand.
+4. The SDK never rewrites or upgrades a fingerprint silently, and `Detect()` never reads a stored
+   one. The fingerprint is always your explicit input.
+
+### Behaviour change: `metadata.fingerprint` is reserved
+
+`CreateMachine`, `ActivateMachine` and `ActivateMachineIdempotent` now record how the fingerprint
+was produced in `metadata.fingerprint`: a plain string is stamped `{"scheme": "custom"}`, a
+fingerprint applied with `WithFingerprint` / `ActivateMachineWith` carries its source and
+strength. The top-level key `fingerprint` of your own `Metadata` is therefore reserved: a
+`Metadata` map that already holds it (any value, `nil` included) is refused with
+`ErrReservedMetadataKey` before any request is sent. Other keys, including `Fingerprint`,
+`fingerprints` and nested `fingerprint` keys, pass through unchanged.
 
 macOS uses [purego](https://github.com/ebitengine/purego) to call IOKit without cgo, so
 `CGO_ENABLED=0` cross-builds keep working. No process is ever started to read an identifier.

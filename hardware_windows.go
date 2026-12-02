@@ -28,8 +28,9 @@ const (
 	ifTypeEthernet = 6
 	ifType80211    = 71
 
-	// GAA_FLAG_SKIP_UNICAST | SKIP_ANYCAST | SKIP_MULTICAST | SKIP_DNS_SERVER
-	adapterSkipFlags = 0x1 | 0x2 | 0x4 | 0x8
+	// GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER.
+	// GAA_FLAG_SKIP_UNICAST and GAA_FLAG_INCLUDE_ALL_INTERFACES stay unset.
+	adapterSkipFlags = 0x2 | 0x4 | 0x8
 
 	// MachineGuid is read from the 64-bit registry view so a 32-bit process
 	// sees the same value.
@@ -214,9 +215,7 @@ func readPermanentMAC() (string, readFailure) {
 	var buf []byte
 	for attempt := 0; attempt < 4; attempt++ {
 		buf = make([]byte, size)
-		// SAFETY: buf is a live allocation of size bytes, size is passed as
-		// the length, and the API reports the needed size on overflow.
-		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, adapterSkipFlags, 0, (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])), &size)
+		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, adapterSkipFlags, 0, adapterHead(buf), &size)
 		if err == nil {
 			break
 		}
@@ -227,11 +226,10 @@ func readPermanentMAC() (string, readFailure) {
 
 	type adapter struct{ name, mac string }
 	var found []adapter
-	// SAFETY: the API wrote a linked list of IP_ADAPTER_ADDRESSES records
-	// into buf; each Next pointer and each AdapterName point inside buf. The
-	// walk is bounded by the buffer size below.
-	head := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-	for aa, n := head, 0; aa != nil && n < 4096; aa, n = aa.Next, n+1 {
+	// The API wrote a linked list of IP_ADAPTER_ADDRESSES records into buf;
+	// each Next pointer and each AdapterName point inside buf, and the walk
+	// is capped at 4096 records.
+	for aa, n := adapterHead(buf), 0; aa != nil && n < 4096; aa, n = aa.Next, n+1 {
 		if aa.IfType != ifTypeEthernet && aa.IfType != ifType80211 {
 			continue
 		}
@@ -251,6 +249,18 @@ func readPermanentMAC() (string, readFailure) {
 	// Sorted by AdapterName (a GUID), never by IfIndex, which changes across reboots.
 	sort.Slice(found, func(i, j int) bool { return found[i].name < found[j].name })
 	return found[0].mac, readFailure{}
+}
+
+// adapterHead views the start of buf as the first IP_ADAPTER_ADDRESSES
+// record. It is the one pointer cast of the adapter path; buf must stay
+// reachable while the result or anything it links to is used.
+func adapterHead(buf []byte) *windows.IpAdapterAddresses {
+	// SAFETY: buf is non-empty (callers allocate at least 16 KiB), a []byte
+	// allocation is aligned for any record type, and the API fills it with a
+	// valid IP_ADAPTER_ADDRESSES list; the Windows API itself requires this
+	// untyped buffer, and a typed Go slice would let the GC read the API's
+	// string data as pointers.
+	return (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
 }
 
 func formatMAC(b []byte) string {
