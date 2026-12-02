@@ -92,11 +92,7 @@ func (darwinReader) read(src Source) (string, readFailure) {
 				return "", f
 			}
 			defer wipe(raw)
-			v, ok := normaliseUUID(raw)
-			if !ok {
-				return "", fail(ReasonMissing)
-			}
-			return v, readFailure{}
+			return textSourceValue(raw, normaliseUUID)
 		})
 	case SourceSMBIOSSerial:
 		return firstUsable(func() (string, readFailure) {
@@ -105,11 +101,7 @@ func (darwinReader) read(src Source) (string, readFailure) {
 				return "", f
 			}
 			defer wipe(raw)
-			v, ok := normaliseSerial(raw)
-			if !ok {
-				return "", fail(ReasonMissing)
-			}
-			return v, readFailure{}
+			return textSourceValue(raw, normaliseSerial)
 		})
 	default:
 		// SourceOSMachineID has no macOS equivalent; the rest are not macOS sources.

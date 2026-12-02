@@ -15,6 +15,8 @@ import (
 // detection. Every call goes through x/sys/windows or a lazily bound
 // kernel32 procedure; no process is started and no PATH lookup happens.
 
+const maxRegistryValue = 4096
+
 const (
 	firmwareSigRSMB = 0x52534D42 // 'RSMB'
 
@@ -123,7 +125,7 @@ func readBootDiskSerial() (string, readFailure) {
 	if err != nil {
 		return "", failFromWindowsErr(err)
 	}
-	defer windows.CloseHandle(vol) //nolint:errcheck // nothing to do on a failed close of a query handle
+	defer func() { _ = windows.CloseHandle(vol) }()
 
 	extents := make([]byte, diskExtentsHeaderSize+diskExtentSize*128)
 	var returned uint32
@@ -142,7 +144,7 @@ func readBootDiskSerial() (string, readFailure) {
 	if err != nil {
 		return "", failFromWindowsErr(err)
 	}
-	defer windows.CloseHandle(drive) //nolint:errcheck // nothing to do on a failed close of a query handle
+	defer func() { _ = windows.CloseHandle(drive) }()
 
 	// STORAGE_PROPERTY_QUERY: PropertyId, QueryType, one byte of AdditionalParameters (padded to 12).
 	query := [12]byte{storageDeviceProperty, 0, 0, 0, propertyStandardQuery, 0, 0, 0}
@@ -192,6 +194,10 @@ func readPermanentMAC() (string, readFailure) {
 		if err == nil {
 			break
 		}
+		if errors.Is(err, windows.ERROR_NO_DATA) {
+			// No adapter at all: nothing eligible, not a failure.
+			return "", fail(ReasonMissing)
+		}
 		if !errors.Is(err, windows.ERROR_BUFFER_OVERFLOW) || attempt == 3 {
 			return "", failFromWindowsErr(err)
 		}
@@ -231,14 +237,21 @@ func readMachineGUID() (string, readFailure) {
 			return "", failFromWindowsErr(err)
 		}
 		defer func() { _ = k.Close() }()
-		s, _, err := k.GetStringValue("MachineGuid")
+		// The raw value, not GetStringValue: that decodes with a NUL cut-off
+		// and would turn a value holding a NUL into a shorter, valid-looking id.
+		size, valType, err := k.GetValue("MachineGuid", nil)
 		if err != nil {
 			return "", failFromWindowsErr(err)
 		}
-		v, ok := normaliseMachineID([]byte(s))
-		if !ok {
+		if valType != registry.SZ || size > maxRegistryValue {
 			return "", fail(ReasonMissing)
 		}
-		return v, readFailure{}
+		buf := make([]byte, size)
+		defer wipe(buf)
+		n, _, err := k.GetValue("MachineGuid", buf)
+		if err != nil {
+			return "", failFromWindowsErr(err)
+		}
+		return textSourceValue(buf[:n], func(b []byte) (string, bool) { return machineGUIDFromUTF16(b) })
 	})
 }

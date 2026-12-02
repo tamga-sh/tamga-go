@@ -44,9 +44,11 @@ func newSysfsReader(roots sysfsRoots) sysfsReader { return sysfsReader{roots: ro
 // maxBlockSteps bounds the partition/dm/md walk; more is an io-error.
 const maxBlockSteps = 32
 
-// maxSysfsFile bounds every file read; no source here is larger than a few
-// hundred bytes.
-const maxSysfsFile = 64 * 1024
+// maxSysfsFile bounds every small file read (udev data, sysfs and /etc
+// files: a few hundred bytes in practice); a larger one is an io-error, never
+// a silent truncation. /proc/self/mountinfo is streamed and has no cap: a
+// host with hundreds of mounts has far more than 64 KiB of it.
+const maxSysfsFile = 1 << 20
 
 func (r sysfsReader) read(src Source) (string, readFailure) {
 	dmi := filepath.Join(r.roots.sys, "class", "dmi", "id")
@@ -88,22 +90,30 @@ func fileCandidate(path string, norm func([]byte) (string, bool)) candidate {
 			return "", failOrAbsent(err)
 		}
 		defer wipe(raw)
-		value, ok := norm(raw)
-		if !ok {
-			return "", fail(ReasonMissing)
-		}
-		return value, readFailure{}
+		return textSourceValue(raw, norm)
 	}
 }
 
 func readSmallFile(path string) ([]byte, error) {
-	f, err := os.Open(path) // #nosec G304 -- path is built from fixed roots and fixed names
+	// Every path is built from the injected roots, fixed names, a maj:min that
+	// validMajMin accepted, and directory entries the OS listed; Clean makes
+	// that explicit (gosec's documented remedy for G304).
+	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxSysfsFile))
+	// One byte more than the limit tells "exactly the limit" from "too big":
+	// a file is never silently truncated.
+	raw, err := io.ReadAll(io.LimitReader(f, maxSysfsFile+1))
+	if err == nil && len(raw) > maxSysfsFile {
+		wipe(raw)
+		return nil, errFileTooLarge
+	}
+	return raw, err
 }
+
+var errFileTooLarge = errors.New("tamga: file larger than the read limit")
 
 func readTrimmed(path string) (string, error) {
 	raw, err := readSmallFile(path)
@@ -118,7 +128,7 @@ func readTrimmed(path string) (string, error) {
 // mount point (field 5) is exactly "/". The last wins: it is the topmost
 // mount, so an initramfs rootfs line does not beat the real root.
 func (r sysfsReader) rootMajMin() (string, bool, error) {
-	f, err := os.Open(filepath.Join(r.roots.proc, "self", "mountinfo")) // #nosec G304 -- fixed root and name
+	f, err := os.Open(filepath.Join(r.roots.proc, "self", "mountinfo"))
 	if err != nil {
 		return "", false, err
 	}

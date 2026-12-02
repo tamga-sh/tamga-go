@@ -85,5 +85,15 @@ func screen(value string) (string, readFailure) {
 	return value, readFailure{}
 }
 
+// textSourceValue normalises the raw bytes of a text source. Bytes the
+// normaliser refuses give missing; the bytes themselves never reach a result.
+func textSourceValue(raw []byte, norm func([]byte) (string, bool)) (string, readFailure) {
+	value, ok := norm(raw)
+	if !ok {
+		return "", fail(ReasonMissing)
+	}
+	return value, readFailure{}
+}
+
 // wipe zeroes a buffer that held a raw value.
 func wipe(b []byte) { clear(b) }

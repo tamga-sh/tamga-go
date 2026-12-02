@@ -2,7 +2,10 @@
 
 package tamga
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // TestWindowsReaderAgainstTheRealMachine runs every Windows source on the
 // machine the tests run on. Which sources a runner has differs (a VM may have
@@ -11,10 +14,16 @@ import "testing"
 // the machine GUID, which every Windows install has, is read.
 func TestWindowsReaderAgainstTheRealMachine(t *testing.T) {
 	r := windowsReader{}
+	// On a GitHub-hosted windows-latest runner all five sources were observed
+	// to read (CI log of the first run); there a failure is a regression.
+	onHostedRunner := os.Getenv("GITHUB_ACTIONS") == "true"
 	for _, src := range []Source{SourceSMBIOSSystemUUID, SourceSMBIOSSerial, SourceBootDiskSerial, SourcePermanentMAC, SourceOSMachineID} {
 		value, f := r.read(src)
 		if f.reason != "" {
 			t.Logf("%s: %s (os code %d)", src, f.reason, f.osCode)
+			if onHostedRunner {
+				t.Errorf("%s: reason %q on a hosted runner, want a value", src, f.reason)
+			}
 			continue
 		}
 		t.Logf("%s: usable value of %d bytes", src, len(value))

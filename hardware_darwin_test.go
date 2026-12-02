@@ -16,9 +16,16 @@ func TestDarwinReaderReadsIOKit(t *testing.T) {
 	if _, ok := normaliseUUID([]byte(uuid)); !ok {
 		t.Fatalf("platform-uuid is not a lower-case UUID (length %d)", len(uuid))
 	}
-	if serial, f := r.read(SourceSMBIOSSerial); f.reason == "" && (serial == "" || isPlaceholder(serial)) {
-		t.Fatalf("smbios-serial returned an unusable value")
+	serial, f := r.read(SourceSMBIOSSerial)
+	if f.reason != "" {
+		t.Logf("smbios-serial: %s (os code %d)", f.reason, f.osCode)
+	} else {
+		t.Logf("smbios-serial: usable value of %d bytes", len(serial))
+		if serial == "" || isPlaceholder(serial) {
+			t.Fatalf("smbios-serial returned an unusable value")
+		}
 	}
+	t.Logf("platform-uuid: usable value of %d bytes", len(uuid))
 	for _, src := range []Source{SourceBootDiskSerial, SourcePermanentMAC, SourceOSMachineID, SourceSMBIOSSystemUUID} {
 		if _, f := r.read(src); f.reason != ReasonNotOnThisPlatform {
 			t.Errorf("%s: reason %q, want not-on-this-platform", src, f.reason)

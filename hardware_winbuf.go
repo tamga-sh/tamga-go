@@ -112,3 +112,27 @@ func selectAdapterMAC(adapters []adapterInfo) (string, readFailure) {
 	mac, _ := macFromBytes(kept[0].mac)
 	return mac, readFailure{}
 }
+
+// machineGUIDFromUTF16 decodes the raw bytes of the MachineGuid registry value
+// (REG_SZ, UTF-16LE, usually NUL-terminated). Trailing NULs are terminators;
+// a NUL anywhere else, an odd byte count, or any code unit above 0x7F makes
+// the value missing, so nothing is truncated at a NUL and no raw character
+// can reach an error. The units are then judged like any text source.
+func machineGUIDFromUTF16(raw []byte) (string, bool) {
+	if len(raw)%2 != 0 {
+		return "", false
+	}
+	units := raw
+	for len(units) >= 2 && units[len(units)-2] == 0 && units[len(units)-1] == 0 {
+		units = units[:len(units)-2]
+	}
+	text := make([]byte, 0, len(units)/2)
+	defer func() { wipe(text) }()
+	for i := 0; i < len(units); i += 2 {
+		if units[i+1] != 0 || units[i] > 0x7f {
+			return "", false
+		}
+		text = append(text, units[i])
+	}
+	return normaliseMachineID(text)
+}
