@@ -39,6 +39,21 @@ linters:
       - third_party$
       - builtin$
       - examples$
+    rules:
+      # OWNER DECISION 2026-12-02: G103 is excluded for hardware_windows.go
+      # only. Reason: the two Win32 calls there need a pointer to a Go buffer
+      # (GetSystemFirmwareTable, and the GetAdaptersAddresses buffer cast);
+      # LazyProc.Call is //go:uintptrescapes, the adapter cast is the same
+      # pattern as Go's own net/interface_windows.go, and an independent
+      # review verified both sites safe and found no unsafe-free design
+      # (a typed slice would let the GC scan the API's string data as
+      # pointers). Every unsafe block carries a SAFETY comment.
+      # Revisit when golang.org/x/sys gains a GetSystemFirmwareTable wrapper
+      # or a typed GetAdaptersAddresses API.
+      - path: hardware_windows\.go
+        linters:
+          - gosec
+        text: "G103"
     # Crypto and checkout code (checkout_license.go, checkout_machine.go,
     # proof.go, internal/crypto/**) is explicitly in scope for gosec, not
     # excluded — see SECURITY.md's mandatory security review for those files.

@@ -136,8 +136,9 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   needs a new scheme string and the owner. All text rules are ASCII-only and byte-based (no
   `strings.TrimSpace`/`ToLower`, no `unicode`, no regexp). `metadata.fingerprint` is reserved:
   `CreateMachine` stamps `{"scheme":"custom"}` and refuses a caller's own key. The two gosec G103
-  findings in `hardware_windows.go` are the unavoidable pointer casts of two Windows calls; they are
-  deliberately not suppressed (owner decision pending).
+  findings in `hardware_windows.go` are the unavoidable pointer casts of two Windows calls; a
+  file-scoped G103 exclusion for that one file in `.golangci.yml` is an owner decision of 2026-12-02
+  (the file's comment records the reason and the condition to revisit). Do not widen it.
 - **`GET /v1/health` must be sent with NO credential** (`health.go`, `Health`).
   `require_authentication` resolves the request's bearer *before* it consults the public-route
   list and propagates a resolution error either way, so a suspended/expired/policy-refused
