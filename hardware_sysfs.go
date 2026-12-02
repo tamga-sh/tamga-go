@@ -137,7 +137,7 @@ func (r sysfsReader) rootMajMin() (string, bool, error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 4096), 1<<20)
 	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
+		fields := mountinfoFields(sc.Text())
 		if len(fields) >= 5 && fields[4] == "/" {
 			found = fields[2]
 		}
@@ -146,6 +146,14 @@ func (r sysfsReader) rootMajMin() (string, bool, error) {
 		return "", false, err
 	}
 	return found, found != "", nil
+}
+
+// mountinfoFields splits a line on the ASCII space only. The kernel escapes
+// space, tab, newline and backslash in paths and nothing else, so a path may
+// hold a no-break space or any other Unicode whitespace that strings.Fields
+// would tear apart.
+func mountinfoFields(line string) []string {
+	return strings.FieldsFunc(line, func(r rune) bool { return r == ' ' })
 }
 
 // validMajMin accepts "<digits>:<digits>" only, so the value can never walk

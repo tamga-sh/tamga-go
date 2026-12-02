@@ -188,15 +188,12 @@ type CreateMachineOptions struct {
 	Hostname    *string
 	Platform    *string
 	Cores       *int32
-	Memory      *int64 // megabytes, not bytes
-	Disk        *int64 // megabytes, not bytes
+	Memory      *int64
+	Disk        *int64
 	Metadata    map[string]any
+	stamp       *fingerprintStamp
 	Fingerprint string
 	LicenseID   string
-
-	// stamped is set by WithFingerprint: Metadata already carries the SDK's
-	// own "fingerprint" entry, so CreateMachine must not refuse or replace it.
-	stamped bool
 }
 
 // CreateMachine registers a machine against a license.

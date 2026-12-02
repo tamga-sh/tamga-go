@@ -2,7 +2,6 @@ package tamga
 
 import (
 	"testing"
-	"unicode/utf8"
 )
 
 // The parsers below take bytes from firmware, the kernel or a driver and must
@@ -92,8 +91,15 @@ func FuzzParseUdev(f *testing.F) {
 		if reason != "" && (value != "" || (reason != ReasonMissing && reason != ReasonPlaceholder)) {
 			t.Fatalf("value %q with reason %q", value, reason)
 		}
-		if reason == "" && (value == "" || !utf8.ValidString(value)) {
-			t.Fatalf("usable result %q", value)
+		if reason == "" {
+			if value == "" || isPlaceholder(value) {
+				t.Fatalf("usable result %q is empty or a placeholder", value)
+			}
+			for i := 0; i < len(value); i++ {
+				if value[i] < 0x20 || value[i] > 0x7e {
+					t.Fatalf("usable result has byte %#x outside 0x20-0x7e", value[i])
+				}
+			}
 		}
 	})
 }

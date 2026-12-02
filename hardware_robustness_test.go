@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -184,4 +185,176 @@ func smbiosTable(typ byte, length int, head []byte, str string) []byte {
 	area[0x07] = 1
 	out := append(area, []byte(str)...)
 	return append(out, 0, 0, 127, 4, 0, 0, 0, 0)
+}
+
+// bootDiskTree is a minimal tree whose root filesystem is partition 8:1 of
+// the NVMe-named disk, with the given mountinfo, udev file and NVMe serial.
+func bootDiskTree(t *testing.T, mountinfo string, files map[string]string) sysfsReader {
+	t.Helper()
+	all := map[string]string{
+		"proc/self/mountinfo":                         mountinfo,
+		"sys/devices/nvme/nvme0/nvme0n1/dev":          "8:0\n",
+		"sys/devices/nvme/nvme0/nvme0n1/p1/dev":       "8:1\n",
+		"sys/devices/nvme/nvme0/nvme0n1/p1/partition": "1\n",
+	}
+	for k, v := range files {
+		all[k] = v
+	}
+	root := writeTree(t, all)
+	if err := os.MkdirAll(filepath.Join(root, "sys", "dev", "block"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for name, target := range map[string]string{
+		"8:0": "../../devices/nvme/nvme0/nvme0n1",
+		"8:1": "../../devices/nvme/nvme0/nvme0n1/p1",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, "sys", "dev", "block", name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return newSysfsReader(sysfsRootsUnder(root))
+}
+
+func skipWithoutColonFiles(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake tree needs ':' in a file name")
+	}
+}
+
+// mountinfo escapes only space, tab, newline and backslash, so a path may hold
+// any other character, a no-break space included. Splitting fields on Unicode
+// whitespace would tear that line apart and lose the root mount.
+func TestMountinfoFieldsSplitOnASCIISpaceOnly(t *testing.T) {
+	skipWithoutColonFiles(t)
+	for _, sep := range []string{" ", " ", "\u0085", "\x0b", "\x0c"} {
+		mi := "36 35 8:7 /a" + sep + "b /mnt/x" + sep + "y rw - ext4 /dev/sda7 rw\n" +
+			"37 35 8:1 /a" + sep + "b / rw - ext4 /dev/sda1 rw\n"
+		r := bootDiskTree(t, mi, map[string]string{"run/udev/data/b8:0": "E:ID_SERIAL_SHORT=UNICODE-PATH-DISK\n"})
+		if value, f := r.read(SourceBootDiskSerial); f.reason != "" || value != "UNICODE-PATH-DISK" {
+			t.Errorf("separator %U in a path: got (%q, %q), want the root line's disk", []rune(sep)[0], value, f.reason)
+		}
+	}
+}
+
+func TestValidMajMin(t *testing.T) {
+	tests := map[string]bool{
+		"8:1": true, "259:0": true, "0:0": true, "": false, ":": false, "8:": false, ":1": false,
+		"8": false, "8:1:2": false, "-1:0": false, "8:-1": false, "a:1": false, "8:b": false,
+		"../..:1": false, "8:1/..": false, "8 :1": false, "٣:1": false,
+	}
+	for in, want := range tests {
+		if got := validMajMin(in); got != want {
+			t.Errorf("validMajMin(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestBootDiskRejectsAnInvalidMajMinBeforeTouchingTheTree(t *testing.T) {
+	skipWithoutColonFiles(t)
+	const udev = "E:ID_SERIAL_SHORT=SHOULD-NOT-BE-READ\n"
+	// mountinfo naming a traversal instead of maj:min
+	r := bootDiskTree(t, "28 1 ../../etc:0 / / rw - ext4 /dev/root rw\n", map[string]string{"run/udev/data/b8:0": udev})
+	if v, f := r.read(SourceBootDiskSerial); v != "" || f.reason != ReasonMissing {
+		t.Errorf("traversal in mountinfo: got (%q, %q), want missing", v, f.reason)
+	}
+	// a disk whose dev file holds garbage
+	r = bootDiskTree(t, "28 1 8:1 / / rw - ext4 /dev/root rw\n", map[string]string{
+		"sys/devices/nvme/nvme0/nvme0n1/dev": "8:0/../../x\n", "run/udev/data/b8:0": udev,
+	})
+	if v, f := r.read(SourceBootDiskSerial); v != "" || f.reason != ReasonMissing {
+		t.Errorf("garbage dev file: got (%q, %q), want missing", v, f.reason)
+	}
+}
+
+// An unreadable udev file (here a directory in its place) is an existing
+// candidate that failed; the ordered fallback still reaches the NVMe serial.
+func TestUnreadableUdevFileFallsThroughToTheNVMeSerial(t *testing.T) {
+	skipWithoutColonFiles(t)
+	mi := "28 1 8:1 / / rw - ext4 /dev/root rw\n"
+	files := map[string]string{"sys/class/nvme/nvme0/serial": "NVME-SERIAL-1\n"}
+	r := bootDiskTree(t, mi, files)
+	if err := os.MkdirAll(filepath.Join(r.roots.run, "udev", "data", "b8:0"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if v, f := r.read(SourceBootDiskSerial); f.reason != "" || v != "NVME-SERIAL-1" {
+		t.Fatalf("got (%q, %q), want the NVMe serial", v, f.reason)
+	}
+	// With no NVMe serial the unreadable udev file's own reason is reported.
+	r = bootDiskTree(t, mi, nil)
+	if err := os.MkdirAll(filepath.Join(r.roots.run, "udev", "data", "b8:0"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if v, f := r.read(SourceBootDiskSerial); v != "" || f.reason != ReasonIOError {
+		t.Fatalf("got (%q, %q), want io-error", v, f.reason)
+	}
+}
+
+func TestStampedForCreateDoesNotMutateTheCallersMetadata(t *testing.T) {
+	md := map[string]any{"env": "prod"}
+	out, err := CreateMachineOptions{Fingerprint: "fp", Metadata: md}.stampedForCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := md["fingerprint"]; leaked || len(md) != 1 {
+		t.Fatalf("the caller's map was modified: %v", md)
+	}
+	if out.Metadata["fingerprint"] == nil {
+		t.Fatal("the stamp is missing from the copy")
+	}
+	hw := HardwareFingerprint{value: strings.Repeat("e", 64), source: SourcePermanentMAC, strength: StrengthHardwareWeak}
+	with, err := CreateMachineOptions{Metadata: md}.WithFingerprint(hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := with.stampedForCreate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, leaked := md["fingerprint"]; leaked {
+		t.Fatalf("WithFingerprint/stampedForCreate modified the caller's map: %v", md)
+	}
+}
+
+// The stamp belongs to the value it was made for: editing the options after
+// WithFingerprint must not send a stamp for a different fingerprint.
+func TestStampIsBoundToTheFingerprintItDescribes(t *testing.T) {
+	hw := HardwareFingerprint{value: strings.Repeat("f", 64), source: SourceBootDiskSerial, strength: StrengthHardware}
+	base, err := CreateMachineOptions{LicenseID: "lic"}.WithFingerprint(hw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("changed fingerprint is refused", func(t *testing.T) {
+		o := base
+		o.Fingerprint = "totally-different"
+		if _, err := o.stampedForCreate(); !errors.Is(err, ErrFingerprintInput) {
+			t.Fatalf("err = %v, want ErrFingerprintInput", err)
+		}
+	})
+	t.Run("forged metadata entry is refused", func(t *testing.T) {
+		o := base
+		o.Metadata = map[string]any{"fingerprint": map[string]any{"scheme": "tamga-hw-v1", "source": "smbios-system-uuid", "strength": "hardware"}}
+		if _, err := o.stampedForCreate(); !errors.Is(err, ErrReservedMetadataKey) {
+			t.Fatalf("err = %v, want ErrReservedMetadataKey", err)
+		}
+	})
+	t.Run("dropped metadata gets the stamp back", func(t *testing.T) {
+		o := base
+		o.Metadata = nil
+		out, err := o.stampedForCreate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(out.Metadata["fingerprint"], hw.Metadata()["fingerprint"]) {
+			t.Fatalf("metadata = %v", out.Metadata)
+		}
+	})
+	t.Run("added keys and an untouched stamp are fine", func(t *testing.T) {
+		o := base
+		o.Metadata = map[string]any{"fingerprint": base.Metadata["fingerprint"], "extra": 1}
+		out, err := o.stampedForCreate()
+		if err != nil || out.Metadata["extra"] != 1 {
+			t.Fatalf("out = %v, err = %v", out.Metadata, err)
+		}
+	})
 }

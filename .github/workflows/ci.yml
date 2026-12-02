@@ -238,7 +238,7 @@ jobs:
         with:
           go-version: stable
       - name: Install govulncheck
-        run: GOOS= go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: GOOS= go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
       - name: govulncheck
         run: govulncheck ./...
 

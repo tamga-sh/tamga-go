@@ -341,7 +341,7 @@ source label leave the machine. Raw serials, UUIDs and MACs are never logged, ne
 never part of an error message or of `fmt` output. The namespace must be the account UUID in
 lowercase hyphenated form; a slug is refused (`ErrInvalidNamespace`).
 
-| Source label | Strength | Read from | Needs root |
+| Source label | Strength | Read from | Needs root (observed) |
 |---|---|---|---|
 | `smbios-system-uuid` | `hardware` | Windows: SMBIOS table. Linux: `/sys/class/dmi/id/product_uuid` (pinned only) | Linux: yes |
 | `smbios-serial` | `hardware` | Windows: system then baseboard serial. macOS: `IOPlatformSerialNumber`. Linux: pinned only | Linux: yes |
@@ -349,6 +349,11 @@ lowercase hyphenated form; a slug is refused (`ErrInvalidNamespace`).
 | `boot-disk-serial` | `hardware` | Linux: udev data or `/sys/class/nvme`. Windows: storage query on the system volume's disk | no |
 | `permanent-mac` | `hardware-weak` | Linux: first physical NIC with a permanent address. Windows: first Ethernet or Wi-Fi adapter by adapter GUID | no |
 | `os-machine-id` | `os-install` | Linux `/etc/machine-id`, Windows `MachineGuid` | no |
+
+The "Needs root" column is research, not a guarantee: the Linux entries come from measurements on one
+Ubuntu VM (`product_uuid` is mode 0400; udev data and sysfs NIC addresses were world-readable), and
+the Windows entries from one run on a GitHub-hosted `windows-latest` runner, which probably runs with
+administrator rights. Test the sources on your own target machines and accounts.
 
 Default order: Windows `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`,
 `permanent-mac`; macOS `platform-uuid`, `smbios-serial`; Linux `boot-disk-serial`,
@@ -408,7 +413,9 @@ strength. The top-level key `fingerprint` of your own `Metadata` is therefore re
 `fingerprints` and nested `fingerprint` keys, pass through unchanged.
 
 macOS uses [purego](https://github.com/ebitengine/purego) to call IOKit without cgo, so
-`CGO_ENABLED=0` cross-builds keep working. No process is ever started to read an identifier.
+`CGO_ENABLED=0` cross-builds keep working. With `CGO_ENABLED=0` the macOS binary links purego's
+cgo-free runtime shim (`fakecgo`). `golang.org/x/sys` and purego are now in every consumer's module
+graph and vendor directory, even on platforms that never call them. No process is ever started to read an identifier.
 
 ## Artifacts
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -252,10 +254,38 @@ func (opts CreateMachineOptions) WithFingerprint(fp FingerprintInput) (CreateMac
 	for k, v := range opts.Metadata {
 		merged[k] = v
 	}
-	merged[metadataFingerprintKey] = described[metadataFingerprintKey]
+	entry, _ := described[metadataFingerprintKey].(map[string]any)
+	merged[metadataFingerprintKey] = maps.Clone(entry)
 	opts.Metadata = merged
 	opts.Fingerprint = value
-	opts.stamped = true
+	opts.stamp = &fingerprintStamp{value: value, entry: maps.Clone(entry)}
+	return opts, nil
+}
+
+// fingerprintStamp binds the SDK's metadata entry to the fingerprint value it
+// describes, so editing the options after WithFingerprint can neither send a
+// stamp for a different fingerprint nor smuggle in a forged one.
+type fingerprintStamp struct {
+	entry map[string]any
+	value string
+}
+
+// restamped re-validates options that went through WithFingerprint. The stamp
+// is valid only for the value it was made for; a changed Fingerprint or an
+// edited "fingerprint" entry is refused, and a dropped one is written again.
+func (opts CreateMachineOptions) restamped() (CreateMachineOptions, error) {
+	if opts.Fingerprint != opts.stamp.value {
+		return opts, fmt.Errorf("%w: Fingerprint was changed after WithFingerprint; call WithFingerprint again", ErrFingerprintInput)
+	}
+	if v, present := opts.Metadata[metadataFingerprintKey]; present && !reflect.DeepEqual(v, opts.stamp.entry) {
+		return opts, ErrReservedMetadataKey
+	}
+	merged := make(map[string]any, len(opts.Metadata)+1)
+	for k, v := range opts.Metadata {
+		merged[k] = v
+	}
+	merged[metadataFingerprintKey] = maps.Clone(opts.stamp.entry)
+	opts.Metadata = merged
 	return opts, nil
 }
 
@@ -264,8 +294,8 @@ func (opts CreateMachineOptions) WithFingerprint(fp FingerprintInput) (CreateMac
 // fingerprint is stamped {"scheme": "custom"} and a caller's own
 // "fingerprint" metadata key is refused.
 func (opts CreateMachineOptions) stampedForCreate() (CreateMachineOptions, error) {
-	if opts.stamped {
-		return opts, nil
+	if opts.stamp != nil {
+		return opts.restamped()
 	}
 	if _, reserved := opts.Metadata[metadataFingerprintKey]; reserved {
 		return opts, ErrReservedMetadataKey
