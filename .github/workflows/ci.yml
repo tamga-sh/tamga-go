@@ -183,6 +183,10 @@ jobs:
         timeout-minutes: 10
         with:
           go-version-file: go.mod
+      - name: Native reader tests
+        # The real readers against the runner itself, without cgo. Kept apart
+        # from the test matrix so a lint finding on one OS cannot hide them.
+        run: go test -count=1 -v -run 'TestHardwareSmoke|TestWindowsReader|TestDarwinReader|TestVectorsWindowsBuffers' .
       - name: Build example
         shell: bash
         run: go build -o "$RUNNER_TEMP/hwfp-example" ./examples/hardware_fingerprint
