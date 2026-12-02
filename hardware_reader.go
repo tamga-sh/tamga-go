@@ -37,35 +37,49 @@ func failFromErr(err error) readFailure {
 	return fail(ReasonIOError)
 }
 
+// reasonAbsent marks a candidate that does not exist (a missing file, an
+// absent udev key). It never leaves this package: ordered fallback skips it.
+const reasonAbsent Reason = "absent"
+
+func absent() readFailure { return fail(reasonAbsent) }
+
 // candidate is one place a source may be read from.
 type candidate func() (string, readFailure)
 
-// firstUsable returns the value of the first candidate that yields one. If
-// none does it reports the first candidate's failure.
-func firstUsable(src Source, candidates ...candidate) (string, readFailure) {
+// firstUsable is the ordered fallback within one source: absent candidates
+// are skipped, the first existing candidate whose value is usable (not empty,
+// not a placeholder) wins, and if none is usable the reason is the first
+// existing candidate's, or missing when no candidate exists.
+func firstUsable(candidates ...candidate) (string, readFailure) {
 	var first readFailure
-	for i, c := range candidates {
+	for _, c := range candidates {
 		value, f := c()
+		if f.reason == reasonAbsent {
+			continue
+		}
 		if f.reason == "" {
-			value, f = screen(src, value)
+			value, f = screen(value)
 		}
 		if f.reason == "" {
 			return value, readFailure{}
 		}
-		if i == 0 {
+		if first.reason == "" {
 			first = f
 		}
+	}
+	if first.reason == "" {
+		return "", fail(ReasonMissing)
 	}
 	return "", first
 }
 
 // screen turns an empty value into missing and a placeholder into
 // placeholder.
-func screen(src Source, value string) (string, readFailure) {
+func screen(value string) (string, readFailure) {
 	if value == "" {
 		return "", fail(ReasonMissing)
 	}
-	if isPlaceholder(src, value) {
+	if isPlaceholder(value) {
 		return "", fail(ReasonPlaceholder)
 	}
 	return value, readFailure{}

@@ -1,7 +1,7 @@
-//go:build linux
+//go:build linux && !android
 
 package tamga
 
-func platformReader() (hardwareReader, []Source) {
-	return newSysfsReader(defaultSysfsRoots()), []Source{SourceBootDiskSerial, SourcePermanentMAC}
+func platformReader() (hardwareReader, platformSpec) {
+	return newSysfsReader(sysfsRootsUnder("/")), specFor("linux")
 }

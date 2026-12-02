@@ -302,11 +302,13 @@ func (opts CreateMachineOptions) stampedForCreate() (CreateMachineOptions, error
 // Detect is synchronous and takes a few milliseconds. Run it off a latency
 // sensitive goroutine if that matters.
 type Detector struct {
-	reader  hardwareReader
-	ns      string
-	sources []Source
-	order   []Source
-	allowOS bool
+	reader      hardwareReader
+	ns          string
+	sources     []Source
+	order       []Source
+	implemented []Source
+	allowOS     bool
+	noOSID      bool
 }
 
 // NewDetector returns a Detector for the given namespace, which must be the
@@ -314,8 +316,8 @@ type Detector struct {
 // application using the slug and another the UUID would split one machine
 // into two seats. The namespace is validated by Detect.
 func NewDetector(namespace string) Detector {
-	reader, order := platformReader()
-	return Detector{ns: namespace, reader: reader, order: order}
+	reader, spec := platformReader()
+	return Detector{ns: namespace, reader: reader, order: spec.order, implemented: spec.implemented, noOSID: spec.noOSID}
 }
 
 // WithSources pins the sources to try, in order, replacing the default
@@ -351,17 +353,16 @@ func (d Detector) Detect() (HardwareFingerprint, error) {
 	}
 	tried := make([]SourceFailure, 0, len(order))
 	for _, src := range order {
+		if !slices.Contains(d.implemented, src) {
+			tried = append(tried, SourceFailure{Source: src, Reason: ReasonNotOnThisPlatform})
+			continue
+		}
 		value, fail := d.reader.read(src)
 		if fail.reason != "" {
 			tried = append(tried, SourceFailure{Source: src, Reason: fail.reason, OSCode: fail.osCode})
 			continue
 		}
-		hash, err := CanonicalFingerprint(
-			FingerprintComponent{Label: "scheme", Value: HardwareFingerprintScheme},
-			FingerprintComponent{Label: "ns", Value: d.ns},
-			FingerprintComponent{Label: "source", Value: string(src)},
-			FingerprintComponent{Label: "value", Value: value},
-		)
+		hash, err := hardwareHash(d.ns, src, value)
 		if err != nil {
 			// The normaliser already drops values with control characters,
 			// so this is unreachable for a conforming reader; treating the
@@ -377,10 +378,21 @@ func (d Detector) Detect() (HardwareFingerprint, error) {
 	return HardwareFingerprint{}, &NoUsableSourceError{Tried: tried}
 }
 
+// hardwareHash is the v1 compute over the four labelled components of the
+// hardware scheme.
+func hardwareHash(ns string, src Source, value string) (string, error) {
+	return CanonicalFingerprint(
+		FingerprintComponent{Label: "scheme", Value: HardwareFingerprintScheme},
+		FingerprintComponent{Label: "ns", Value: ns},
+		FingerprintComponent{Label: "source", Value: string(src)},
+		FingerprintComponent{Label: "value", Value: value},
+	)
+}
+
 func (d Detector) effectiveOrder() ([]Source, error) {
 	if d.sources == nil {
 		order := slices.Clone(d.order)
-		if d.allowOS {
+		if d.allowOS && !d.noOSID {
 			order = append(order, SourceOSMachineID)
 		}
 		return order, nil

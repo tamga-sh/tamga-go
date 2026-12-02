@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios
 
 package tamga
 
@@ -79,33 +79,33 @@ func loadIOKit() *ioKit {
 
 type darwinReader struct{}
 
-func platformReader() (hardwareReader, []Source) {
-	return darwinReader{}, []Source{SourcePlatformUUID, SourceSMBIOSSerial}
+func platformReader() (hardwareReader, platformSpec) {
+	return darwinReader{}, specFor("macos")
 }
 
 func (darwinReader) read(src Source) (string, readFailure) {
 	switch src {
 	case SourcePlatformUUID:
-		return firstUsable(src, func() (string, readFailure) {
+		return firstUsable(func() (string, readFailure) {
 			raw, f := platformExpertProperty("IOPlatformUUID")
 			if f.reason != "" {
 				return "", f
 			}
 			defer wipe(raw)
-			v, ok := normaliseUUID(string(raw))
+			v, ok := normaliseUUID(raw)
 			if !ok {
 				return "", fail(ReasonMissing)
 			}
 			return v, readFailure{}
 		})
 	case SourceSMBIOSSerial:
-		return firstUsable(src, func() (string, readFailure) {
+		return firstUsable(func() (string, readFailure) {
 			raw, f := platformExpertProperty("IOPlatformSerialNumber")
 			if f.reason != "" {
 				return "", f
 			}
 			defer wipe(raw)
-			v, ok := normaliseSerial(string(raw))
+			v, ok := normaliseSerial(raw)
 			if !ok {
 				return "", fail(ReasonMissing)
 			}

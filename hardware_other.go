@@ -1,16 +1,15 @@
-//go:build !linux && !windows && !darwin
+//go:build !(linux && !android) && !windows && !(darwin && !ios)
 
 package tamga
 
-// unsupportedReader serves platforms with no hardware reader: the default
-// order is empty, so nothing is tried and Detect reports not-on-this-platform
-// itself; a pinned source reports not-on-this-platform.
+// unsupportedReader serves platforms with no hardware reader. Its spec has no
+// implemented source, so Detect never calls it.
 type unsupportedReader struct{}
 
 func (unsupportedReader) read(Source) (string, readFailure) {
 	return "", fail(ReasonNotOnThisPlatform)
 }
 
-func platformReader() (hardwareReader, []Source) {
-	return unsupportedReader{}, nil
+func platformReader() (hardwareReader, platformSpec) {
+	return unsupportedReader{}, specFor("other")
 }

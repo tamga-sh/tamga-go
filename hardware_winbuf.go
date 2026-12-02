@@ -1,35 +1,41 @@
 package tamga
 
-import "encoding/binary"
-
-// The functions in this file parse the byte buffers the Windows disk and
-// adapter APIs fill in. They touch no OS API, so they are built and tested
-// on every platform; hardware_windows.go is the only caller.
-
-const (
-	// VOLUME_DISK_EXTENTS: a uint32 count, 4 bytes of padding, then
-	// DISK_EXTENT records of {DiskNumber uint32, pad uint32, StartingOffset
-	// int64, ExtentLength int64}.
-	diskExtentsHeaderSize = 8
-	diskExtentSize        = 24
-	// STORAGE_DEVICE_DESCRIPTOR.SerialNumberOffset lives at byte 24.
-	storageSerialOffsetField = 24
-	storageDescriptorMinSize = storageSerialOffsetField + 4
+import (
+	"bytes"
+	"encoding/binary"
+	"slices"
 )
 
-// lowestDiskNumber returns the smallest DiskNumber among the extents in a
-// VOLUME_DISK_EXTENTS buffer. ok is false when the buffer holds no complete
-// extent; a count larger than the buffer is clamped to what fits.
+// The functions in this file parse the byte buffers the Windows disk and
+// adapter APIs fill in, and choose among adapters. They touch no OS API, so
+// they are built and tested on every platform; hardware_windows.go is the
+// only caller.
+
+const (
+	// VOLUME_DISK_EXTENTS: a u32 count, 4 bytes of padding, then DISK_EXTENT
+	// records whose first u32 is the disk number, 24 bytes each.
+	diskExtentsHeaderSize = 8
+	diskExtentSize        = 24
+	// STORAGE_DEVICE_DESCRIPTOR has a 36-byte header; SerialNumberOffset is
+	// the u32 at byte 24.
+	storageDescriptorHeader  = 36
+	storageSerialOffsetField = 24
+)
+
+// lowestDiskNumber returns the smallest disk number, compared unsigned, among
+// the counted extents of a VOLUME_DISK_EXTENTS buffer. A count of 0, or a
+// count whose records do not fit in the buffer, reports ok = false; the
+// product is computed in 64 bits, so no count can overflow it.
 func lowestDiskNumber(buf []byte) (n uint32, ok bool) {
 	if len(buf) < diskExtentsHeaderSize {
 		return 0, false
 	}
 	count := uint64(binary.LittleEndian.Uint32(buf))
-	fit := uint64(len(buf)-diskExtentsHeaderSize) / diskExtentSize
-	count = min(count, fit)
-	for i := range count {
-		off := diskExtentsHeaderSize + int(i)*diskExtentSize
-		disk := binary.LittleEndian.Uint32(buf[off:])
+	if count == 0 || diskExtentsHeaderSize+diskExtentSize*count > uint64(len(buf)) {
+		return 0, false
+	}
+	for i := range int(count) {
+		disk := binary.LittleEndian.Uint32(buf[diskExtentsHeaderSize+i*diskExtentSize:])
 		if !ok || disk < n {
 			n, ok = disk, true
 		}
@@ -37,33 +43,72 @@ func lowestDiskNumber(buf []byte) (n uint32, ok bool) {
 	return n, ok
 }
 
-// storageDescriptorSerial extracts the NUL-terminated serial string from a
-// STORAGE_DEVICE_DESCRIPTOR buffer. A zero offset, an offset outside the
-// buffer or a string with no terminator all report ok = false.
-func storageDescriptorSerial(buf []byte) (serial []byte, ok bool) {
-	if len(buf) < storageDescriptorMinSize {
-		return nil, false
+// parseStorageDescriptor returns the normalised, placeholder-gated serial of
+// a STORAGE_DEVICE_DESCRIPTOR buffer. An offset of 0, below the 36-byte
+// header, or not below the buffer length is missing, as is a string with no
+// NUL before the end. The descriptor's Size field is not consulted.
+func parseStorageDescriptor(buf []byte) (string, readFailure) {
+	if len(buf) < storageDescriptorHeader {
+		return "", fail(ReasonMissing)
 	}
 	off := uint64(binary.LittleEndian.Uint32(buf[storageSerialOffsetField:]))
-	if off == 0 || off >= uint64(len(buf)) {
-		return nil, false
+	if off < storageDescriptorHeader || off >= uint64(len(buf)) {
+		return "", fail(ReasonMissing)
 	}
-	for i := int(off); i < len(buf); i++ {
-		if buf[i] == 0 {
-			if i == int(off) {
-				return nil, false
-			}
-			return buf[off:i], true
-		}
+	str := buf[off:]
+	end := bytes.IndexByte(str, 0)
+	if end < 0 {
+		return "", fail(ReasonMissing)
 	}
-	return nil, false
+	value, ok := normaliseSerial(str[:end])
+	if !ok {
+		return "", fail(ReasonMissing)
+	}
+	return screen(value)
 }
 
 // storageDescriptorSize returns the Size field of a descriptor header, used
-// to retry with a buffer big enough for the whole descriptor.
+// only to retry the query with a buffer big enough for the whole descriptor.
 func storageDescriptorSize(buf []byte) uint32 {
 	if len(buf) < 8 {
 		return 0
 	}
 	return binary.LittleEndian.Uint32(buf[4:])
+}
+
+const (
+	ifTypeEthernet = 6
+	ifType80211    = 71
+)
+
+// adapterInfo is what the selection needs from one IP_ADAPTER_ADDRESSES
+// record.
+type adapterInfo struct {
+	name   string // AdapterName, a GUID string
+	mac    []byte // PhysicalAddress[:PhysicalAddressLength]
+	ifType uint32
+}
+
+// selectAdapterMAC keeps Ethernet and IEEE 802.11 adapters with a six-byte
+// address that is neither all-zero nor broadcast, orders them by AdapterName
+// bytewise (never by IfIndex, which changes across reboots) and returns the
+// first one's MAC. Virtual Ethernet adapters report IfType 6 and may be
+// selected.
+func selectAdapterMAC(adapters []adapterInfo) (string, readFailure) {
+	var kept []adapterInfo
+	for _, a := range adapters {
+		if a.ifType != ifTypeEthernet && a.ifType != ifType80211 {
+			continue
+		}
+		if mac, ok := macFromBytes(a.mac); !ok || isUnusableMAC(mac) {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	if len(kept) == 0 {
+		return "", fail(ReasonMissing)
+	}
+	slices.SortStableFunc(kept, func(x, y adapterInfo) int { return bytes.Compare([]byte(x.name), []byte(y.name)) })
+	mac, _ := macFromBytes(kept[0].mac)
+	return mac, readFailure{}
 }

@@ -237,3 +237,27 @@ jobs:
         run: GOOS= go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: govulncheck
         run: govulncheck ./...
+
+  fuzz-smbios:
+    # Short fuzz runs of the parsers that take bytes from firmware, the kernel
+    # or a driver. The seed corpus (every vector input) also runs inside the
+    # normal test job. Check name: fuzz-smbios.
+    name: fuzz-smbios
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        timeout-minutes: 10
+        with:
+          go-version-file: go.mod
+      - name: Fuzz the SMBIOS walker
+        run: go test -run '^$' -fuzz '^FuzzParseSMBIOS$' -fuzztime 30s .
+      - name: Fuzz the udev parser
+        run: go test -run '^$' -fuzz '^FuzzParseUdev$' -fuzztime 15s .
+      - name: Fuzz the Windows buffer parsers
+        run: go test -run '^$' -fuzz '^FuzzWindowsBuffers$' -fuzztime 15s .

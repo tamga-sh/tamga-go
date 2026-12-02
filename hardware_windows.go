@@ -4,8 +4,7 @@ package tamga
 
 import (
 	"errors"
-	"sort"
-	"strings"
+	"slices"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -25,9 +24,6 @@ const (
 	storageDeviceProperty = 0
 	propertyStandardQuery = 0
 
-	ifTypeEthernet = 6
-	ifType80211    = 71
-
 	// GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER.
 	// GAA_FLAG_SKIP_UNICAST and GAA_FLAG_INCLUDE_ALL_INTERFACES stay unset.
 	adapterSkipFlags = 0x2 | 0x4 | 0x8
@@ -41,35 +37,27 @@ var procGetSystemFirmwareTable = windows.NewLazySystemDLL("kernel32.dll").NewPro
 
 type windowsReader struct{}
 
-func platformReader() (hardwareReader, []Source) {
-	return windowsReader{}, []Source{
-		SourceSMBIOSSystemUUID, SourceSMBIOSSerial, SourceBootDiskSerial, SourcePermanentMAC,
-	}
+func platformReader() (hardwareReader, platformSpec) {
+	return windowsReader{}, specFor("windows")
 }
 
 func (w windowsReader) read(src Source) (string, readFailure) {
 	switch src {
-	case SourceSMBIOSSystemUUID:
-		table, major, minor, f := readSMBIOSTable()
+	case SourceSMBIOSSystemUUID, SourceSMBIOSSerial:
+		raw, f := readRawSMBIOS()
 		if f.reason != "" {
 			return "", f
 		}
-		defer wipe(table)
-		res := parseSMBIOS(table, major, minor)
-		if res.systemUUIDFail.reason != "" {
-			return "", res.systemUUIDFail
+		defer wipe(raw)
+		res := parseRawSMBIOS(raw)
+		if src == SourceSMBIOSSystemUUID {
+			return res.systemUUID.value, res.systemUUID.fail
 		}
-		return screen(src, res.systemUUID)
-	case SourceSMBIOSSerial:
-		table, major, minor, f := readSMBIOSTable()
-		if f.reason != "" {
-			return "", f
-		}
-		defer wipe(table)
-		res := parseSMBIOS(table, major, minor)
-		return firstUsable(src,
-			func() (string, readFailure) { return res.systemSerial, res.systemSerialFail },
-			func() (string, readFailure) { return res.boardSerial, res.boardSerialFail })
+		// Both serial candidates always exist, so an unusable chain reports
+		// the system serial's reason.
+		return firstUsable(
+			func() (string, readFailure) { return res.systemSerial.value, res.systemSerial.fail },
+			func() (string, readFailure) { return res.boardSerial.value, res.boardSerial.fail })
 	case SourceBootDiskSerial:
 		return readBootDiskSerial()
 	case SourcePermanentMAC:
@@ -95,16 +83,15 @@ func failFromWindowsErr(err error) readFailure {
 	return failFromErr(err)
 }
 
-// readSMBIOSTable returns the SMBIOS structure table (without the
-// RawSMBIOSData header) and the SMBIOS version.
-func readSMBIOSTable() (table []byte, major, minor int, f readFailure) {
-	const headerSize = 8 // Used20CallingMethod, major, minor, DmiRevision, Length(4)
+// readRawSMBIOS returns the RawSMBIOSData buffer GetSystemFirmwareTable
+// produces: an 8-byte header followed by the structure table.
+func readRawSMBIOS() ([]byte, readFailure) {
 	size, _, callErr := procGetSystemFirmwareTable.Call(firmwareSigRSMB, 0, 0, 0)
 	if size == 0 {
-		return nil, 0, 0, failFromWindowsErr(callErr)
+		return nil, failFromWindowsErr(callErr)
 	}
-	if size < headerSize || size > 16<<20 {
-		return nil, 0, 0, fail(ReasonMissing)
+	if size > 16<<20 {
+		return nil, fail(ReasonMissing)
 	}
 	buf := make([]byte, size)
 	// SAFETY: buf is a live, writable allocation of exactly size bytes, and
@@ -112,15 +99,9 @@ func readSMBIOSTable() (table []byte, major, minor int, f readFailure) {
 	got, _, callErr := procGetSystemFirmwareTable.Call(firmwareSigRSMB, 0, uintptr(unsafe.Pointer(&buf[0])), size)
 	if got == 0 || got > size {
 		wipe(buf)
-		return nil, 0, 0, failFromWindowsErr(callErr)
+		return nil, failFromWindowsErr(callErr)
 	}
-	buf = buf[:got]
-	major, minor = int(buf[1]), int(buf[2])
-	declared := uint64(buf[4]) | uint64(buf[5])<<8 | uint64(buf[6])<<16 | uint64(buf[7])<<24
-	avail := uint64(len(buf) - headerSize)
-	table = append([]byte(nil), buf[headerSize:headerSize+int(min(declared, avail))]...)
-	wipe(buf)
-	return table, major, minor, readFailure{}
+	return buf[:got], readFailure{}
 }
 
 // openNoAccess opens a device with desired access 0: enough for the query
@@ -184,16 +165,8 @@ func readBootDiskSerial() (string, readFailure) {
 		out = make([]byte, need)
 	}
 	defer wipe(out)
-	raw, ok := storageDescriptorSerial(out[:min(int(returned), len(out))])
-	if !ok {
-		return "", fail(ReasonMissing)
-	}
 	// Used exactly as returned: a byte-pair-swapped ATA serial is not unswapped.
-	value, ok := normaliseSerial(string(raw))
-	if !ok {
-		return "", fail(ReasonMissing)
-	}
-	return screen(SourceBootDiskSerial, value)
+	return parseStorageDescriptor(out[:min(int(returned), len(out))])
 }
 
 func uitoa(n uint32) string {
@@ -224,31 +197,19 @@ func readPermanentMAC() (string, readFailure) {
 		}
 	}
 
-	type adapter struct{ name, mac string }
-	var found []adapter
+	var adapters []adapterInfo
 	// The API wrote a linked list of IP_ADAPTER_ADDRESSES records into buf;
 	// each Next pointer and each AdapterName point inside buf, and the walk
 	// is capped at 4096 records.
 	for aa, n := adapterHead(buf), 0; aa != nil && n < 4096; aa, n = aa.Next, n+1 {
-		if aa.IfType != ifTypeEthernet && aa.IfType != ifType80211 {
-			continue
-		}
-		if aa.PhysicalAddressLength != 6 {
-			continue
-		}
-		addr := aa.PhysicalAddress[:6]
-		mac, _ := normaliseMAC(formatMAC(addr))
-		if mac == "" || isUnusableMAC(mac) {
-			continue
-		}
-		found = append(found, adapter{name: windows.BytePtrToString(aa.AdapterName), mac: mac})
+		length := min(int(aa.PhysicalAddressLength), len(aa.PhysicalAddress))
+		adapters = append(adapters, adapterInfo{
+			name:   windows.BytePtrToString(aa.AdapterName),
+			mac:    slices.Clone(aa.PhysicalAddress[:length]),
+			ifType: aa.IfType,
+		})
 	}
-	if len(found) == 0 {
-		return "", fail(ReasonMissing)
-	}
-	// Sorted by AdapterName (a GUID), never by IfIndex, which changes across reboots.
-	sort.Slice(found, func(i, j int) bool { return found[i].name < found[j].name })
-	return found[0].mac, readFailure{}
+	return selectAdapterMAC(adapters)
 }
 
 // adapterHead views the start of buf as the first IP_ADAPTER_ADDRESSES
@@ -263,21 +224,8 @@ func adapterHead(buf []byte) *windows.IpAdapterAddresses {
 	return (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
 }
 
-func formatMAC(b []byte) string {
-	const hexdigits = "0123456789abcdef"
-	var sb strings.Builder
-	for i, c := range b {
-		if i > 0 {
-			sb.WriteByte(':')
-		}
-		sb.WriteByte(hexdigits[c>>4])
-		sb.WriteByte(hexdigits[c&0xf])
-	}
-	return sb.String()
-}
-
 func readMachineGUID() (string, readFailure) {
-	return firstUsable(SourceOSMachineID, func() (string, readFailure) {
+	return firstUsable(func() (string, readFailure) {
 		k, err := registry.OpenKey(registry.LOCAL_MACHINE, cryptoKeyPath, registry.QUERY_VALUE|registry.WOW64_64KEY)
 		if err != nil {
 			return "", failFromWindowsErr(err)
@@ -287,7 +235,10 @@ func readMachineGUID() (string, readFailure) {
 		if err != nil {
 			return "", failFromWindowsErr(err)
 		}
-		v := normaliseMachineID(s)
+		v, ok := normaliseMachineID([]byte(s))
+		if !ok {
+			return "", fail(ReasonMissing)
+		}
 		return v, readFailure{}
 	})
 }

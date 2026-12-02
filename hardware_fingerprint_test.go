@@ -2,13 +2,14 @@ package tamga
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"reflect"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -38,6 +39,7 @@ func detectorWith(r *fakeReader, order ...Source) Detector {
 	d := NewDetector(hwTestNS)
 	d.reader = r
 	d.order = order
+	d.implemented = allSources
 	return d
 }
 
@@ -368,78 +370,6 @@ func TestSourceFailureString(t *testing.T) {
 	}
 }
 
-func TestLowestDiskNumber(t *testing.T) {
-	extent := func(buf []byte, disk uint32) []byte {
-		rec := make([]byte, diskExtentSize)
-		binary.LittleEndian.PutUint32(rec, disk)
-		return append(buf, rec...)
-	}
-	header := func(n uint32) []byte {
-		h := make([]byte, diskExtentsHeaderSize)
-		binary.LittleEndian.PutUint32(h, n)
-		return h
-	}
-	tests := []struct {
-		name   string
-		buf    []byte
-		want   uint32
-		wantOK bool
-	}{
-		{"empty", nil, 0, false},
-		{"short header", []byte{1, 0, 0}, 0, false},
-		{"zero extents", header(0), 0, false},
-		{"one extent", extent(header(1), 3), 3, true},
-		{"lowest of two", extent(extent(header(2), 7), 2), 2, true},
-		{"count larger than buffer is clamped", extent(header(1000), 4), 4, true},
-		{"truncated extent is ignored", append(header(1), make([]byte, diskExtentSize-1)...), 0, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := lowestDiskNumber(tt.buf)
-			if got != tt.want || ok != tt.wantOK {
-				t.Fatalf("got (%d, %v), want (%d, %v)", got, ok, tt.want, tt.wantOK)
-			}
-		})
-	}
-}
-
-func TestStorageDescriptorSerial(t *testing.T) {
-	desc := func(offset uint32, tail string) []byte {
-		b := make([]byte, storageDescriptorMinSize)
-		binary.LittleEndian.PutUint32(b[storageSerialOffsetField:], offset)
-		return append(b, tail...)
-	}
-	tests := []struct {
-		name   string
-		want   string
-		buf    []byte
-		wantOK bool
-	}{
-		{name: "nil", buf: nil, want: "", wantOK: false},
-		{name: "too short", buf: make([]byte, storageDescriptorMinSize-1), want: "", wantOK: false},
-		{name: "zero offset", buf: desc(0, "SERIAL\x00"), want: "", wantOK: false},
-		{name: "offset past the end", buf: desc(9999, "SERIAL\x00"), want: "", wantOK: false},
-		{name: "offset at the end", buf: desc(storageDescriptorMinSize, ""), want: "", wantOK: false},
-		{name: "no terminator", buf: desc(storageDescriptorMinSize, "SERIAL"), want: "", wantOK: false},
-		{name: "empty string", buf: desc(storageDescriptorMinSize, "\x00"), want: "", wantOK: false},
-		{name: "serial", buf: desc(storageDescriptorMinSize, "WD-1234\x00junk"), want: "WD-1234", wantOK: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := storageDescriptorSerial(tt.buf)
-			if string(got) != tt.want || ok != tt.wantOK {
-				t.Fatalf("got (%q, %v), want (%q, %v)", got, ok, tt.want, tt.wantOK)
-			}
-		})
-	}
-	if storageDescriptorSize(nil) != 0 {
-		t.Error("storageDescriptorSize(nil) != 0")
-	}
-	if got := storageDescriptorSize([]byte{0, 0, 0, 0, 8, 1, 0, 0}); got != 264 {
-		t.Errorf("storageDescriptorSize = %d", got)
-	}
-}
-
 func capturingClient(t *testing.T) (c *Client, bodies *[]map[string]any, requests *int) {
 	t.Helper()
 	var got []map[string]any
@@ -545,5 +475,28 @@ func TestDetectWithNothingToTryReportsNotOnThisPlatform(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not-on-this-platform") {
 		t.Fatalf("message %q", err.Error())
+	}
+}
+
+func TestFailFromErrMapsToExactlyOneReason(t *testing.T) {
+	tests := []struct {
+		err  error
+		name string
+		want readFailure
+	}{
+		{&fs.PathError{Op: "open", Path: "/secret/path", Err: syscall.EACCES}, "permission", fail(ReasonPermissionDenied)},
+		{&fs.PathError{Op: "open", Path: "/secret/path", Err: syscall.ENOENT}, "not exist", fail(ReasonMissing)},
+		{&fs.PathError{Op: "read", Path: "/secret/path", Err: syscall.EIO}, "errno", readFailure{reason: ReasonIOError, osCode: int(syscall.EIO)}},
+		{errors.New("something else"), "other", fail(ReasonIOError)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := failFromErr(tt.err); got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+	if got := failOrAbsent(fs.ErrNotExist); got.reason != reasonAbsent {
+		t.Errorf("a missing file is %q, want it skipped as absent", got.reason)
 	}
 }

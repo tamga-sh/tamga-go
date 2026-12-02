@@ -2,83 +2,93 @@ package tamga
 
 import (
 	"bufio"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 )
 
-// sysfsRoots are the directories the Linux reader looks under. They are
-// injectable so tests can point them at a fake tree on any OS.
+// sysfsRoots are the directories the Linux reader looks under. One prefix
+// covers all of them; tests point it at a fake tree on any OS.
 type sysfsRoots struct {
 	proc   string // /proc
 	sys    string // /sys
 	run    string // /run
 	etc    string // /etc
-	varLib string // /var/lib
+	varDir string // /var
 }
 
-func defaultSysfsRoots() sysfsRoots {
-	return sysfsRoots{proc: "/proc", sys: "/sys", run: "/run", etc: "/etc", varLib: "/var/lib"}
+// sysfsRootsUnder returns the five roots below prefix; "/" is the real system.
+func sysfsRootsUnder(prefix string) sysfsRoots {
+	return sysfsRoots{
+		proc:   filepath.Join(prefix, "proc"),
+		sys:    filepath.Join(prefix, "sys"),
+		run:    filepath.Join(prefix, "run"),
+		etc:    filepath.Join(prefix, "etc"),
+		varDir: filepath.Join(prefix, "var"),
+	}
 }
 
-// sysfsReader reads the Linux sources from plain files. It is kept free of
-// build tags so the same code is exercised on every CI runner.
+// sysfsReader reads the Linux sources from plain files. It carries no build
+// tag, so the same code runs on every CI runner against a fake tree.
 type sysfsReader struct {
 	roots sysfsRoots
 }
 
 func newSysfsReader(roots sysfsRoots) sysfsReader { return sysfsReader{roots: roots} }
 
-// maxBlockDepth bounds the dm/md/partition walk so a malformed tree cannot
-// loop forever.
-const maxBlockDepth = 16
+// maxBlockSteps bounds the partition/dm/md walk; more is an io-error.
+const maxBlockSteps = 32
 
 // maxSysfsFile bounds every file read; no source here is larger than a few
 // hundred bytes.
 const maxSysfsFile = 64 * 1024
 
 func (r sysfsReader) read(src Source) (string, readFailure) {
+	dmi := filepath.Join(r.roots.sys, "class", "dmi", "id")
 	switch src {
 	case SourceBootDiskSerial:
 		return r.bootDiskSerial()
 	case SourcePermanentMAC:
 		return r.permanentMAC()
 	case SourceSMBIOSSystemUUID:
-		return firstUsable(src, r.fileValue(filepath.Join(r.roots.sys, "class", "dmi", "id", "product_uuid"), normUUIDValue))
+		return firstUsable(fileCandidate(filepath.Join(dmi, "product_uuid"), normaliseUUID))
 	case SourceSMBIOSSerial:
-		dmi := filepath.Join(r.roots.sys, "class", "dmi", "id")
-		return firstUsable(src,
-			r.fileValue(filepath.Join(dmi, "product_serial"), normSerialValue),
-			r.fileValue(filepath.Join(dmi, "board_serial"), normSerialValue))
+		return firstUsable(
+			fileCandidate(filepath.Join(dmi, "product_serial"), normaliseSerial),
+			fileCandidate(filepath.Join(dmi, "board_serial"), normaliseSerial))
 	case SourceOSMachineID:
-		return firstUsable(src,
-			r.fileValue(filepath.Join(r.roots.etc, "machine-id"), normMachineIDValue),
-			r.fileValue(filepath.Join(r.roots.varLib, "dbus", "machine-id"), normMachineIDValue))
+		return firstUsable(
+			fileCandidate(filepath.Join(r.roots.etc, "machine-id"), normaliseMachineID),
+			fileCandidate(filepath.Join(r.roots.varDir, "lib", "dbus", "machine-id"), normaliseMachineID))
 	default:
 		return "", fail(ReasonNotOnThisPlatform)
 	}
 }
 
-func normUUIDValue(s string) (string, bool)   { return normaliseUUID(s) }
-func normSerialValue(s string) (string, bool) { return normaliseSerial(s) }
-func normMachineIDValue(s string) (string, bool) {
-	v := normaliseMachineID(s)
-	return v, v != ""
+// failOrAbsent maps an OS error for an ordered-fallback candidate: a thing
+// that does not exist is skipped, everything else keeps its reason.
+func failOrAbsent(err error) readFailure {
+	if errors.Is(err, fs.ErrNotExist) {
+		return absent()
+	}
+	return failFromErr(err)
 }
 
-// fileValue reads path and normalises its content. A value the normaliser
-// refuses is reported as missing.
-func (r sysfsReader) fileValue(path string, norm func(string) (string, bool)) candidate {
+// fileCandidate reads path and normalises its bytes. A value the normaliser
+// refuses is missing.
+func fileCandidate(path string, norm func([]byte) (string, bool)) candidate {
 	return func() (string, readFailure) {
 		raw, err := readSmallFile(path)
 		if err != nil {
-			return "", failFromErr(err)
+			return "", failOrAbsent(err)
 		}
 		defer wipe(raw)
-		value, ok := norm(string(raw))
+		value, ok := norm(raw)
 		if !ok {
 			return "", fail(ReasonMissing)
 		}
@@ -101,11 +111,12 @@ func readTrimmed(path string) (string, error) {
 		return "", err
 	}
 	defer wipe(raw)
-	return strings.TrimSpace(string(raw)), nil
+	return string(trimASCII(raw)), nil
 }
 
-// rootMajMin returns the maj:min of the filesystem mounted at "/". With
-// several mounts on "/" the last one listed is the visible one.
+// rootMajMin returns field 3 (maj:min) of the last mountinfo line whose
+// mount point (field 5) is exactly "/". The last wins: it is the topmost
+// mount, so an initramfs rootfs line does not beat the real root.
 func (r sysfsReader) rootMajMin() (string, bool, error) {
 	f, err := os.Open(filepath.Join(r.roots.proc, "self", "mountinfo")) // #nosec G304 -- fixed root and name
 	if err != nil {
@@ -117,7 +128,6 @@ func (r sysfsReader) rootMajMin() (string, bool, error) {
 	sc.Buffer(make([]byte, 0, 4096), 1<<20)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		// id parent maj:min root mountpoint ...
 		if len(fields) >= 5 && fields[4] == "/" {
 			found = fields[2]
 		}
@@ -128,84 +138,145 @@ func (r sysfsReader) rootMajMin() (string, bool, error) {
 	return found, found != "", nil
 }
 
-var nvmeDiskName = regexp.MustCompile(`^(nvme[0-9]+)n[0-9]+$`)
+// validMajMin accepts "<digits>:<digits>" only, so the value can never walk
+// out of /sys/dev/block.
+func validMajMin(s string) bool {
+	maj, min, ok := strings.Cut(s, ":")
+	if !ok || maj == "" || min == "" {
+		return false
+	}
+	for _, part := range []string{maj, min} {
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func (r sysfsReader) bootDiskSerial() (string, readFailure) {
 	majMin, ok, err := r.rootMajMin()
 	if err != nil {
 		return "", failFromErr(err)
 	}
-	if !ok {
+	if !ok || !validMajMin(majMin) {
 		return "", fail(ReasonMissing)
 	}
-	diskPath, f := r.physicalDisk(majMin)
+	disk, f := r.physicalDisk(majMin)
 	if f.reason != "" {
 		return "", f
 	}
-	diskMajMin, err := readTrimmed(filepath.Join(diskPath, "dev"))
+	diskMajMin, err := readTrimmed(filepath.Join(disk, "dev"))
 	if err != nil {
 		return "", failFromErr(err)
 	}
-
-	denied := false
-	udev := filepath.Join(r.roots.run, "udev", "data", "b"+diskMajMin)
-	if raw, err := readSmallFile(udev); err == nil {
-		serial, reason := parseUdevSerial(raw)
-		wipe(raw)
-		if reason == "" {
-			if v, f := screen(SourceBootDiskSerial, serial); f.reason == "" {
-				return v, readFailure{}
-			} else if f.reason == ReasonPlaceholder {
-				return "", f
-			}
-		}
-	} else if f := failFromErr(err); f.reason == ReasonPermissionDenied {
-		denied = true
+	if !validMajMin(diskMajMin) {
+		return "", fail(ReasonMissing)
 	}
 
-	if m := nvmeDiskName.FindStringSubmatch(filepath.Base(diskPath)); m != nil {
-		serialFile := filepath.Join(r.roots.sys, "class", "nvme", m[1], "serial")
-		v, f := firstUsable(SourceBootDiskSerial, r.fileValue(serialFile, normSerialValue))
-		if f.reason == "" || f.reason != ReasonMissing {
-			return v, f
-		}
+	var short, scsi keyedValue
+	var udevFail readFailure
+	// The udev values alias raw, so it is wiped only when the lookup is done.
+	raw, err := readSmallFile(filepath.Join(r.roots.run, "udev", "data", "b"+diskMajMin))
+	if err == nil {
+		defer wipe(raw)
+		short, scsi = udevKeys(raw)
+	} else {
+		udevFail = failOrAbsent(err)
 	}
-	if denied {
-		return "", fail(ReasonPermissionDenied)
+	candidates := []candidate{keyedCandidate(short), keyedCandidate(scsi)}
+	if udevFail.reason != "" {
+		// An unreadable udev file is one existing candidate that failed.
+		candidates = []candidate{func() (string, readFailure) { return "", udevFail }}
 	}
-	return "", fail(ReasonMissing)
+	if ctrl, ok := nvmeController(filepath.Base(disk)); ok {
+		candidates = append(candidates,
+			fileCandidate(filepath.Join(r.roots.sys, "class", "nvme", ctrl, "serial"), normaliseSerial))
+	}
+	return firstUsable(candidates...)
+}
+
+// nvmeController returns "nvme<N>" for a disk named exactly nvme<N>n<M>.
+// Native-multipath names such as nvme0c1n1 do not match, and the controller
+// is never taken from a parent directory.
+func nvmeController(disk string) (string, bool) {
+	rest, ok := strings.CutPrefix(disk, "nvme")
+	if !ok {
+		return "", false
+	}
+	n, rest, ok := cutDigits(rest)
+	if !ok {
+		return "", false
+	}
+	rest, ok = strings.CutPrefix(rest, "n")
+	if !ok {
+		return "", false
+	}
+	if _, rest, ok = cutDigits(rest); !ok || rest != "" {
+		return "", false
+	}
+	return "nvme" + n, true
+}
+
+func cutDigits(s string) (digits, rest string, ok bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return s[:i], s[i:], i > 0
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
+}
+
+func isFile(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 // physicalDisk walks from the maj:min of the root filesystem to the sysfs
-// directory of the physical disk: dm and md devices are followed through
-// slaves/ (the slave whose name sorts first bytewise), a partition resolves
-// to its parent disk.
+// directory of the physical disk. Devices are recognised by markers, never by
+// name: a directory with a file "partition" continues with its parent (the
+// disk); one with a subdirectory "dm" or "md" continues with the target of
+// its first slaves/ entry in bytewise order; anything else is the disk. More
+// than maxBlockSteps hops is an io-error.
 func (r sysfsReader) physicalDisk(majMin string) (string, readFailure) {
 	path, err := filepath.EvalSymlinks(filepath.Join(r.roots.sys, "dev", "block", majMin))
 	if err != nil {
 		return "", failFromErr(err)
 	}
-	for range maxBlockDepth {
-		if _, err := os.Stat(filepath.Join(path, "partition")); err == nil {
-			path = filepath.Dir(path)
-			continue
-		}
-		entries, err := os.ReadDir(filepath.Join(path, "slaves"))
-		if err != nil || len(entries) == 0 {
+	for steps := 0; ; steps++ {
+		var next string
+		switch {
+		case isFile(filepath.Join(path, "partition")):
+			next = filepath.Dir(path)
+		case isDir(filepath.Join(path, "dm")) || isDir(filepath.Join(path, "md")):
+			entries, err := os.ReadDir(filepath.Join(path, "slaves"))
+			if err != nil {
+				return "", failFromErr(err)
+			}
+			if len(entries) == 0 {
+				return "", fail(ReasonMissing)
+			}
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			slices.Sort(names)
+			if next, err = filepath.EvalSymlinks(filepath.Join(path, "slaves", names[0])); err != nil {
+				return "", failFromErr(err)
+			}
+		default:
 			return path, readFailure{}
 		}
-		names := make([]string, len(entries))
-		for i, e := range entries {
-			names[i] = e.Name()
-		}
-		slices.Sort(names)
-		next, err := filepath.EvalSymlinks(filepath.Join(path, "slaves", names[0]))
-		if err != nil {
-			return "", failFromErr(err)
+		if steps+1 > maxBlockSteps {
+			return "", readFailure{reason: ReasonIOError}
 		}
 		path = next
 	}
-	return "", fail(ReasonMissing)
 }
 
 func (r sysfsReader) permanentMAC() (string, readFailure) {
@@ -220,32 +291,37 @@ func (r sysfsReader) permanentMAC() (string, readFailure) {
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		if name == "lo" {
-			continue
+		if mac, ok := r.eligibleMAC(filepath.Join(netDir, name), name); ok {
+			return mac, readFailure{}
 		}
-		dir := filepath.Join(netDir, name)
-		if assign, err := readTrimmed(filepath.Join(dir, "addr_assign_type")); err != nil || assign != "0" {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "device")); err != nil {
-			continue
-		}
-		if sub, err := filepath.EvalSymlinks(filepath.Join(dir, "device", "subsystem")); err == nil && filepath.Base(sub) == "usb" {
-			continue
-		}
-		raw, err := readTrimmed(filepath.Join(dir, "address"))
-		if err != nil {
-			continue
-		}
-		mac, ok := normaliseMAC(raw)
-		if !ok || isUnusableMAC(mac) {
-			continue
-		}
-		return mac, readFailure{}
 	}
 	return "", fail(ReasonMissing)
 }
 
-func isUnusableMAC(mac string) bool {
-	return mac == "00:00:00:00:00:00" || mac == "ff:ff:ff:ff:ff:ff"
+// eligibleMAC applies the NIC eligibility rule; any failing test skips the
+// interface, never an error.
+func (r sysfsReader) eligibleMAC(dir, name string) (string, bool) {
+	if name == "lo" {
+		return "", false
+	}
+	if assign, err := readTrimmed(filepath.Join(dir, "addr_assign_type")); err != nil || assign != "0" {
+		return "", false
+	}
+	if st, err := os.Lstat(filepath.Join(dir, "device")); err != nil || st.Mode()&fs.ModeSymlink == 0 {
+		return "", false
+	}
+	sub, err := os.Readlink(filepath.Join(dir, "device", "subsystem"))
+	if err != nil || path.Base(sub) == "usb" {
+		return "", false
+	}
+	raw, err := readSmallFile(filepath.Join(dir, "address"))
+	if err != nil {
+		return "", false
+	}
+	defer wipe(raw)
+	mac, ok := normaliseMAC(raw)
+	if !ok || isUnusableMAC(mac) {
+		return "", false
+	}
+	return mac, true
 }
