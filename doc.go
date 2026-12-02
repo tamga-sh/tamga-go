@@ -66,6 +66,12 @@
 // application and a Kubernetes sidecar. Choose the components, then pass
 // them in.
 //
+// Hardware detection is a separate, opt-in API: NewDetector (or
+// Client.DetectFingerprint) reads one hardware identifier, namespaced by the
+// account UUID, and returns a HardwareFingerprint whose source and strength
+// ActivateMachineWith records in the machine metadata. See the "Hardware
+// fingerprints" section of the README.
+//
 // # Artifacts
 //
 // Once CheckUpgrade reports a newer release, ListReleaseArtifacts and
@@ -232,6 +238,7 @@
 //   - release.go            Release resource and the auto-update check
 //   - artifact.go           Artifact resource, list/get, presigned download URL
 //   - fingerprint.go        CanonicalFingerprint — stable machine fingerprints
+//   - hardware_*.go         Hardware fingerprint detection: Detector, per-OS readers, parsers
 //   - health.go             Unauthenticated /v1/health probe
 //   - checkout_license.go   .lic file parse/verify (Ed25519 signature + HKDF-derived AES key)
 //   - checkout_machine.go   .machine file parse/verify (multi-scheme signature + HKDF key)

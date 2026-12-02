@@ -285,11 +285,10 @@ Component order does not matter, leading and trailing ASCII whitespace is trimme
 **preserved** — lowercasing a base64 or hex identifier corrupts it, so `"ABC123"` and `"abc123"`
 are deliberately different machines.
 
-**It reads no hardware identifiers, and it never will.** What identifies a machine is a product
-decision: a cloned VM template shares its board and disk serials, a container has none, and a
-replaced motherboard changes them. No default is right for both a desktop application and a
-Kubernetes sidecar, and eight SDKs each guessing would disagree silently — which is
-double-billing, not a warning. Choose the components yourself.
+**`CanonicalFingerprint` itself reads no hardware identifiers, and it never will.** It stays a
+pure function over the components you give it, so a vendor that wants its own rule (a deployment
+id for Kubernetes, say) keeps it. Hardware detection is a separate, opt-in API described in
+[Hardware fingerprints](#hardware-fingerprints) below.
 
 Values are **not** Unicode-normalised, and that is a constraint rather than an oversight: NFC
 needs a new dependency in Go and Rust and ICU or hand-rolled tables in C11, and a rule the eight
@@ -306,6 +305,79 @@ to prevent.
 The algorithm is pinned by [`testdata/fingerprint-vectors.json`](testdata/fingerprint-vectors.json),
 a cross-SDK vector set produced by an independent SHA-256 implementation — not by any SDK — so a
 port cannot pass merely by agreeing with itself.
+
+### Hardware fingerprints
+
+`NewDetector` reads one hardware identifier of the machine it runs on and returns the
+fingerprint to send. It is available by default and optional: a program that never calls it is
+unaffected, and `CanonicalFingerprint` remains the way to send a vendor-chosen ("custom")
+fingerprint.
+
+```go
+fp, err := client.DetectFingerprint(ctx, nil) // namespace = the client's account UUID
+if err != nil {
+    var none *tamga.NoUsableSourceError
+    if errors.As(err, &none) {
+        // none.Tried lists every source and why it failed; use a custom fingerprint.
+    }
+    return err
+}
+machine, meta, err := client.ActivateMachineWith(ctx, fp, tamga.CreateMachineOptions{
+    LicenseID: licenseID,
+}, nil)
+// fp.Source() and fp.Strength() are also written to metadata.fingerprint.
+```
+
+`ActivateMachineWith` accepts a `HardwareFingerprint` or a `tamga.CustomFingerprint`. For
+`CreateMachine` or `ActivateMachineIdempotent`, call `opts, err := opts.WithFingerprint(fp)`
+first. Both refuse to run when your own `Metadata` already holds the reserved key
+`"fingerprint"`; every other metadata key passes through unchanged.
+
+**One source per fingerprint, namespaced by your account.** The fingerprint is a SHA-256 over
+the scheme (`tamga-hw-v1`), your account UUID, the source label and the value, so a hardware
+change in an unrelated component costs no seat, the same machine gets the same fingerprint
+across all your products, and two vendors cannot correlate one machine. Only that hash and the
+source label leave the machine. Raw serials, UUIDs and MACs are never logged, never persisted and
+never part of an error message or of `fmt` output. The namespace must be the account UUID in
+lowercase hyphenated form; a slug is refused (`ErrInvalidNamespace`).
+
+| Source label | Strength | Read from | Needs root |
+|---|---|---|---|
+| `smbios-system-uuid` | `hardware` | Windows: SMBIOS table. Linux: `/sys/class/dmi/id/product_uuid` (pinned only) | Linux: yes |
+| `smbios-serial` | `hardware` | Windows: system then baseboard serial. macOS: `IOPlatformSerialNumber`. Linux: pinned only | Linux: yes |
+| `platform-uuid` | `hardware` | macOS `IOPlatformUUID` | no |
+| `boot-disk-serial` | `hardware` | Linux: udev data or `/sys/class/nvme`. Windows: storage query on the system volume's disk | no |
+| `permanent-mac` | `hardware-weak` | First physical NIC with a permanent address | no |
+| `os-machine-id` | `os-install` | Linux `/etc/machine-id`, Windows `MachineGuid` | no |
+
+Default order: Windows `smbios-system-uuid`, `smbios-serial`, `boot-disk-serial`,
+`permanent-mac`; macOS `platform-uuid`, `smbios-serial`; Linux `boot-disk-serial`,
+`permanent-mac`. The first usable source wins. Any other OS fails with `not-on-this-platform`.
+
+- **Root Linux services:** the default order never depends on privilege, so a root run and a
+  user run give the same value. A service that runs as root and wants the firmware UUID pins it:
+  `NewDetector(ns).WithSources(tamga.SourceSMBIOSSystemUUID)`.
+- **Pin what you first detected.** On first activation store `fp.Source()` in your configuration
+  and detect with `WithSources(saved)` from then on, so a disk that later gains a serial cannot
+  switch the source under you. The value is still re-read from the hardware every time, so this
+  does not weaken clone resistance.
+- **OS install ids are refused by default.** `/etc/machine-id` and `MachineGuid` are copied with a
+  disk image, so a clone would present the same fingerprint as the original. Opt in with
+  `AllowOSInstallIDs(true)`; the result then says `os-install`.
+- **No usable source is an error, not a fallback.** An unprivileged process in a VMware guest
+  without disk serials has only `permanent-mac`; a container usually has none. `Detect` then
+  returns `*NoUsableSourceError`. For containers, Kubernetes and auto-scaled fleets use
+  `CanonicalFingerprint` with a deployment id and `CustomFingerprint`. The same applies to CI and
+  to per-user licensing.
+- **Offline caveat.** A cloned machine that keeps a cached `.machine` file can run offline until
+  that file's `exp`. Give cached files a bounded lifetime, for example 7 to 30 days.
+- **Blocking call.** Detection takes a few milliseconds and cannot be cancelled. Call it before
+  the hot path, or from its own goroutine.
+- **What it does not protect against:** a patched binary can send any string. The server only
+  flags a fingerprint below the policy minimum; it does not refuse one.
+
+macOS uses [purego](https://github.com/ebitengine/purego) to call IOKit without cgo, so
+`CGO_ENABLED=0` cross-builds keep working. No process is ever started to read an identifier.
 
 ## Artifacts
 
