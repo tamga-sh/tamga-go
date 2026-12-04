@@ -72,6 +72,13 @@
 // ActivateMachineWith records in the machine metadata. See the "Hardware
 // fingerprints" section of the README.
 //
+// The server rates every fingerprint itself, from the source label alone:
+// MachineAttributes carries FingerprintScheme, FingerprintSource,
+// FingerprintStrength (a FingerprintStrength, distinct from Strength) and
+// FingerprintBelowMinimum against PolicyAttributes.FingerprintMinStrength,
+// and ListMachinesOptions.FingerprintStrengths filters the machine list by it.
+// The minimum only warns; the server never refuses an activation over it.
+//
 // # Artifacts
 //
 // Once CheckUpgrade reports a newer release, ListReleaseArtifacts and

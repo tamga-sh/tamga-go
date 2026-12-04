@@ -139,6 +139,21 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   findings in `hardware_windows.go` are the unavoidable pointer casts of two Windows calls; a
   file-scoped G103 exclusion for that one file in `.golangci.yml` is an owner decision of 2026-12-02
   (the file's comment records the reason and the condition to revisit). Do not widen it.
+- **The server rates the fingerprint; the SDK only reads the rating** (`tamga-api` 0.5.2). A machine
+  carries `FingerprintScheme`, `FingerprintSource`, `FingerprintStrength` and `FingerprintBelowMinimum`;
+  a policy carries `FingerprintMinStrength`; `GET /machines` takes `filter[fingerprint_strength]` as ONE
+  CSV value (`ListMachinesOptions.FingerprintStrengths`, empty sends nothing). `FingerprintStrength`
+  (`fingerprint_strength.go`) is the **server's** upper-case spelling (`HARDWARE`, `HARDWARE_WEAK`,
+  `OS_INSTALL`, `CUSTOM`, `UNREPORTED`), not `Strength` (the lower-case label this SDK *claims* in
+  `metadata.fingerprint`; the server ignores that claim and rates from the source). It is a plain string
+  type like `HeartbeatStatus`/`ValidationCode`, so an unknown level keeps its string and never breaks
+  decoding; there is no ordering on purpose, `FingerprintBelowMinimum` is the server's verdict against the
+  policy's *current* minimum and only flags, never refuses. An older server and a `.machine` issued before
+  it omit all of these: `MachineAttributes.UnmarshalJSON` defaults the strength to `UNREPORTED` (scheme and
+  source nil, flag false) and `PolicyAttributes.FingerprintMinStrength` is a pointer (nil = no minimum).
+  Keep both: a bare string field would decode a missing strength to `""`. The proof and machine-file
+  signatures cover the raw payload bytes (`MachinePayload.Raw`), not a re-marshalled
+  `MachineAttributes`, so adding fields cannot change what verifies.
 - **`GET /v1/health` must be sent with NO credential** (`health.go`, `Health`).
   `require_authentication` resolves the request's bearer *before* it consults the public-route
   list and propagates a resolution error either way, so a suspended/expired/policy-refused
@@ -272,8 +287,9 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   `page[number]`/`page[size]`; `/machines/{id}/components` and `/machines/{id}/processes` take a
   bare `limit` + `page[after]` and return no `meta` at all. That disagreement is real server
   behaviour — do not unify the two shapes in either direction.
-- **`GET /machines` has NO fingerprint filter.** `ListMachinesFilters` accepts
-  `filter[license|owner|group|platform]` and nothing else; `filter[q]` is a case-insensitive
+- **`GET /machines` has NO filter on the fingerprint VALUE.** `ListMachinesFilters` accepts
+  `filter[license|owner|group|platform]` plus `filter[fingerprint_strength]` (the server's
+  *rating*, not the value; see the provenance bullet); `filter[q]` is a case-insensitive
   `%term%` ILIKE across name/hostname/fingerprint, trimmed and truncated to 200 chars.
   `FindMachineByFingerprint` therefore narrows with `filter[q]` and then compares for exact
   equality client-side — containment is a strict superset of equality, so the pair can miss a

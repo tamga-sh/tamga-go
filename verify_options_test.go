@@ -334,6 +334,9 @@ func TestLicenseVerifyWithKeySetOptions_AppliesTheSameChecks(t *testing.T) {
 // ----- machine files -----
 
 type machSpec struct {
+	// extraAttrs are merged into the attributes last, e.g. the server's
+	// fingerprint provenance fields.
+	extraAttrs  map[string]any
 	licenseID   string
 	policyID    string
 	fingerprint string
@@ -373,6 +376,9 @@ func (s machSpec) json() string {
 	}
 	if s.withRelationships {
 		attrs["owner_id"], attrs["group_id"], attrs["environment_id"] = "owner-1", "group-1", "env-1"
+	}
+	for k, v := range s.extraAttrs {
+		attrs[k] = v
 	}
 	meta := map[string]any{"iat": s.iat, "jti": "jti-m", "kid": "kid-1"}
 	if s.exp != 0 {

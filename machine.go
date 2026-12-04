@@ -45,30 +45,75 @@ type Machine struct {
 // disagree about this field, and a caller holding a Machine cannot tell
 // which kind it has — so never size a ping interval from it. Read the
 // policy instead: Client.HeartbeatIntervalForLicense.
+//
+// The four Fingerprint* provenance fields are read-only and set by the
+// server (tamga-api 0.5.2): FingerprintScheme and FingerprintSource say how
+// the fingerprint was derived, FingerprintStrength is the server's own rating
+// of it, and FingerprintBelowMinimum is its verdict against the policy's
+// CURRENT FingerprintMinStrength. The rating is derived from the source label
+// alone, never from what the client claims, and the flag only warns: the
+// server never refuses an activation over it. A response without them (an
+// older server, or a signed .machine file issued before it) still decodes:
+// scheme and source nil, strength FingerprintStrengthUnreported, flag false.
+// See FingerprintStrength.
 type MachineAttributes struct {
 	// LicenseID and PolicyID are always present in a signed .machine payload.
 	// An empty string means the server did not send them.
 	LicenseID string `json:"license_id"`
 	PolicyID  string `json:"policy_id"`
 	// OwnerID, GroupID and EnvironmentID are the optional relationships.
-	OwnerID         *string         `json:"owner_id"`
-	GroupID         *string         `json:"group_id"`
-	EnvironmentID   *string         `json:"environment_id"`
-	Platform        *string         `json:"platform"`
-	NextHeartbeatAt *string         `json:"next_heartbeat_at"`
-	Memory          *int64          `json:"memory"` // megabytes, not bytes
-	Disk            *int64          `json:"disk"`   // megabytes, not bytes
-	IP              *string         `json:"ip"`
-	Hostname        *string         `json:"hostname"`
-	Cores           *int32          `json:"cores"`
-	LastCheckOutAt  *string         `json:"last_check_out_at"`
-	Name            *string         `json:"name"`
-	LastHeartbeatAt *string         `json:"last_heartbeat_at"`
-	Fingerprint     string          `json:"fingerprint"`
-	HeartbeatStatus HeartbeatStatus `json:"heartbeat_status"`
-	Created         string          `json:"created"`
-	Updated         string          `json:"updated"`
-	Metadata        json.RawMessage `json:"metadata"`
+	OwnerID         *string `json:"owner_id"`
+	GroupID         *string `json:"group_id"`
+	EnvironmentID   *string `json:"environment_id"`
+	Platform        *string `json:"platform"`
+	NextHeartbeatAt *string `json:"next_heartbeat_at"`
+	Memory          *int64  `json:"memory"` // megabytes, not bytes
+	Disk            *int64  `json:"disk"`   // megabytes, not bytes
+	IP              *string `json:"ip"`
+	Hostname        *string `json:"hostname"`
+	Cores           *int32  `json:"cores"`
+	LastCheckOutAt  *string `json:"last_check_out_at"`
+	Name            *string `json:"name"`
+	LastHeartbeatAt *string `json:"last_heartbeat_at"`
+	// FingerprintScheme is how the fingerprint was derived: "tamga-hw-v1"
+	// for a hardware fingerprint from DetectFingerprint, "custom" for one the
+	// vendor chose, nil when the activation reported nothing. A
+	// self-description the client made, not something the server verified.
+	FingerprintScheme *string `json:"fingerprint_scheme"`
+	// FingerprintSource is the hardware source that produced the fingerprint
+	// ("boot-disk-serial", "permanent-mac", ...) when the scheme is
+	// tamga-hw-v1 and the label is one the server knows; nil otherwise.
+	// Compare with HardwareFingerprint.Source.
+	FingerprintSource *string `json:"fingerprint_source"`
+	// FingerprintStrength is the server's rating of the fingerprint.
+	// FingerprintStrengthUnreported when the response carries none.
+	FingerprintStrength FingerprintStrength `json:"fingerprint_strength"`
+	Fingerprint         string              `json:"fingerprint"`
+	HeartbeatStatus     HeartbeatStatus     `json:"heartbeat_status"`
+	Created             string              `json:"created"`
+	Updated             string              `json:"updated"`
+	Metadata            json.RawMessage     `json:"metadata"`
+	// FingerprintBelowMinimum is true when FingerprintStrength ranks below
+	// the machine's policy's FingerprintMinStrength as it is NOW, so editing
+	// the policy re-flags machines created under the old minimum. Always
+	// false when the policy sets none. A flag only: never a refusal.
+	FingerprintBelowMinimum bool `json:"fingerprint_below_minimum"`
+}
+
+// UnmarshalJSON decodes a machine's attributes and defaults
+// FingerprintStrength to FingerprintStrengthUnreported when the payload omits
+// it (or sends null), which is what an older server and a .machine file issued
+// before the server tracked provenance both do. Signature verification never
+// goes through here: the proof and machine-file signatures cover the raw
+// payload bytes, which MachinePayload.Raw keeps untouched.
+func (a *MachineAttributes) UnmarshalJSON(data []byte) error {
+	type plain MachineAttributes // drops the method set, so this does not recurse
+	decoded := plain{FingerprintStrength: FingerprintStrengthUnreported}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*a = MachineAttributes(decoded)
+	return nil
 }
 
 // HeartbeatStatus is a machine's heartbeat state:

@@ -223,7 +223,7 @@ term. If you want a bounded offline window, request a `ttl` at checkout and veri
 | Call | Route | Notes |
 |---|---|---|
 | `GetMachine(id)` | `GET /machines/{id}` | Joins the policy, so `HeartbeatStatus` and `NextHeartbeatAt` are real. Can report `DEAD`. |
-| `ListMachines(opts)` | `GET /machines` | **Offset**-paginated (`MachinePage.Page`). Filters: license/owner/group/platform plus free-text `Query`. **No fingerprint filter.** |
+| `ListMachines(opts)` | `GET /machines` | **Offset**-paginated (`MachinePage.Page`). Filters: license/owner/group/platform, the server's fingerprint rating (`FingerprintStrengths`), plus free-text `Query`. **No filter on the fingerprint value itself.** |
 | `UpdateMachine(id, opts)` | `PATCH /machines/{id}` | Enveloped body. Omitted fields are unchanged and cannot be cleared to NULL. Heartbeat fields on the response use the 600s fallback. |
 | `FindMachineByFingerprint(licenseID, fp)` | — | `filter[q]` narrowing plus a client-side exact match, scoped to one license. |
 | `ActivateMachineIdempotent(opts, scope)` | — | `ActivateMachine`, but a `409 FINGERPRINT_TAKEN` is recovered into the existing machine instead of raised. |
@@ -416,6 +416,47 @@ macOS uses [purego](https://github.com/ebitengine/purego) to call IOKit without 
 `CGO_ENABLED=0` cross-builds keep working. With `CGO_ENABLED=0` the macOS binary links purego's
 cgo-free runtime shim (`fakecgo`). `golang.org/x/sys` and purego are now in every consumer's module
 graph and vendor directory, even on platforms that never call them. No process is ever started to read an identifier.
+
+### Reading how the server rated a fingerprint
+
+The server records the descriptor above on the machine and rates it **itself**, from the
+source label alone, so a patched client cannot talk its way up. Read it back:
+
+```go
+machine, err := client.GetMachine(ctx, machineID)
+if err != nil {
+	return err
+}
+a := machine.Attributes
+// a.FingerprintScheme ("tamga-hw-v1", "custom" or nil) and a.FingerprintSource are *string;
+// a.FingerprintStrength is the server's rating.
+fmt.Println(a.FingerprintStrength) // HARDWARE, HARDWARE_WEAK, OS_INSTALL, CUSTOM or UNREPORTED
+if a.FingerprintBelowMinimum {
+	// The policy asked for a stronger fingerprint than this machine has. Warn-only:
+	// the machine is still activated and validates.
+}
+
+// The weak machines of one license, whatever their policy says.
+weak, err := client.ListMachines(ctx, tamga.ListMachinesOptions{
+	LicenseIDs: []string{licenseID},
+	FingerprintStrengths: []tamga.FingerprintStrength{
+		tamga.FingerprintStrengthHardwareWeak,
+		tamga.FingerprintStrengthOSInstall,
+		tamga.FingerprintStrengthCustom,
+		tamga.FingerprintStrengthUnreported,
+	},
+})
+```
+
+`FingerprintStrength` is a string type with the constants `FingerprintStrengthHardware`,
+`FingerprintStrengthHardwareWeak`, `FingerprintStrengthOSInstall`, `FingerprintStrengthCustom` and
+`FingerprintStrengthUnreported`. A level a newer server adds decodes to its own string rather
+than failing the machine, so compare against the constants and treat anything else as unknown.
+It is not the `Strength` type, which is what this SDK *claims* in `metadata.fingerprint`. A
+policy's weakest accepted level is `PolicyAttributes.FingerprintMinStrength` (`nil` = no
+minimum). Machines created before the server tracked this, and every response from an older
+server, read as `FingerprintStrengthUnreported` with no scheme and no source. A signed `.machine`
+file carries the same four attributes when the server that issued it knew them.
 
 ## Artifacts
 
