@@ -55,14 +55,14 @@ const maxListMachinesOffset = 100_000
 // optional; the zero value lists the first page of the account's machines
 // newest-first.
 //
-// ⚠️ There is NO fingerprint filter. The server's ListMachinesFilters
-// accepts filter[license], filter[owner], filter[group] and
-// filter[platform] and nothing else. Query (filter[q]) is the only way to
-// narrow by fingerprint, and it is a case-insensitive substring match
+// ⚠️ There is NO filter on the fingerprint VALUE. Query (filter[q]) is the
+// only way to narrow by it, and it is a case-insensitive substring match
 // across name, hostname AND fingerprint — not an equality test. Use
-// FindMachineByFingerprint rather than hand-rolling that comparison.
+// FindMachineByFingerprint rather than hand-rolling that comparison. (The
+// server's filter[fingerprint_strength], FingerprintStrengths below, filters
+// on how the fingerprint was rated, not on what it is.)
 //
-// The four id/platform filters are comma-joined into ONE query value
+// The id/platform/strength filters are comma-joined into ONE query value
 // (filter[license]=a,b,c). A repeated key is not a list server-side: it
 // silently collapses to its last occurrence, so this SDK never sends one.
 // At most 50 values per filter, each at most 200 characters, or the
@@ -89,6 +89,14 @@ type ListMachinesOptions struct {
 	// Platforms restricts the listing to these platform strings
 	// (filter[platform]). Exact match, unlike Query.
 	Platforms []string
+	// FingerprintStrengths keeps only machines whose fingerprint the server
+	// rates as one of these (filter[fingerprint_strength], sent as one
+	// comma-separated value; an empty list sends nothing). To find the weak
+	// ones ask for FingerprintStrengthHardwareWeak, FingerprintStrengthOSInstall,
+	// FingerprintStrengthCustom and FingerprintStrengthUnreported rather than
+	// reading MachineAttributes.FingerprintBelowMinimum off every page: that
+	// flag follows each machine's own policy, this filter does not.
+	FingerprintStrengths []FingerprintStrength
 	// Page is the 1-based page number (page[number]). Values below 1 are
 	// raised to 1 server-side. Asking for a page whose row offset would
 	// exceed 100,000 is a 400 PAGE_OUT_OF_RANGE — narrow with a filter
@@ -122,6 +130,9 @@ func (o ListMachinesOptions) query() url.Values {
 		if len(values) > 0 {
 			q.Set(name, strings.Join(values, ","))
 		}
+	}
+	if len(o.FingerprintStrengths) > 0 {
+		q.Set("filter[fingerprint_strength]", joinFingerprintStrengths(o.FingerprintStrengths))
 	}
 	return q
 }
@@ -264,7 +275,7 @@ func (c *Client) UpdateMachine(ctx context.Context, machineID string, opts Updat
 // on licenseID by its exact fingerprint, returning found = false when the
 // license has no such machine.
 //
-// There is no fingerprint filter on GET /machines, so this is a two-step
+// There is no filter on the fingerprint VALUE on GET /machines, so this is a two-step
 // search and the two steps are not interchangeable:
 //
 //  1. Narrow server-side with filter[q], a case-insensitive '%term%'

@@ -242,12 +242,23 @@ type Policy struct {
 // matter how long it has reported HeartbeatDead. Read it before
 // concluding anything from a machine's heartbeat status.
 type PolicyAttributes struct {
-	CheckInInterval                  *CheckInInterval       `json:"check_in_interval"`
-	MaxUsers                         *int32                 `json:"max_users"`
-	Duration                         *int64                 `json:"duration"`
-	MaxProcesses                     *int32                 `json:"max_processes"`
-	Scheme                           *string                `json:"scheme"`
-	MaxCores                         *int32                 `json:"max_cores"`
+	CheckInInterval *CheckInInterval `json:"check_in_interval"`
+	MaxUsers        *int32           `json:"max_users"`
+	Duration        *int64           `json:"duration"`
+	MaxProcesses    *int32           `json:"max_processes"`
+	Scheme          *string          `json:"scheme"`
+	MaxCores        *int32           `json:"max_cores"`
+	// FingerprintMinStrength is the weakest machine fingerprint this
+	// policy's vendor wants to see, or nil (the default) for no minimum. Nil
+	// when the response omits it (an older server) or sends null. The server
+	// stores only FingerprintStrengthHardware, FingerprintStrengthHardwareWeak
+	// or FingerprintStrengthOSInstall here; a minimum of Custom or Unreported
+	// would flag nothing. An unrecognized level keeps its string.
+	//
+	// Warn-only: a machine below it is still activated and still validates;
+	// it is flagged by MachineAttributes.FingerprintBelowMinimum and by a
+	// machine.fingerprint.weak webhook raised at activation.
+	FingerprintMinStrength           *FingerprintStrength   `json:"fingerprint_min_strength"`
 	MaxMachines                      *int32                 `json:"max_machines"`
 	HeartbeatDuration                *int32                 `json:"heartbeat_duration"`
 	CheckInIntervalCount             *int32                 `json:"check_in_interval_count"`

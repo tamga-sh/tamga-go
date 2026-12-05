@@ -117,8 +117,8 @@ func TestListMachines_OffsetPaginationAndFilterWireNames(t *testing.T) {
 	if n := len(gotQuery["filter[license]"]); n != 1 {
 		t.Errorf("filter[license] sent %d times, want 1", n)
 	}
-	// There is no fingerprint filter on this route. Sending one would be
-	// silently ignored and would make FindMachineByFingerprint's
+	// There is no filter on the fingerprint VALUE on this route. Sending one
+	// would be silently ignored and would make FindMachineByFingerprint's
 	// client-side equality step look redundant.
 	if _, ok := gotQuery["filter[fingerprint]"]; ok {
 		t.Error("filter[fingerprint] was sent; the server has no such filter")
