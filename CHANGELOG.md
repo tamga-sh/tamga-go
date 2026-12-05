@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.6.0](https://github.com/tamga-sh/tamga-go/compare/v1.5.0...v1.6.0) (2026-12-05)
+
+
+### Features
+
+* **machines:** model the server's fingerprint provenance and rating ([#51](https://github.com/tamga-sh/tamga-go/issues/51)) ([4f37601](https://github.com/tamga-sh/tamga-go/commit/4f3760197245ea0c3c8eea233466fefd5c5a0f9e))
+
 ## [1.5.0](https://github.com/tamga-sh/tamga-go/compare/v1.4.1...v1.5.0) (2026-12-02)
 
 
