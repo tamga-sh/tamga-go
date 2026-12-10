@@ -173,7 +173,7 @@ func TestMachineFile_SignedWithProvenanceExposesIt(t *testing.T) {
 	}}
 	file, pub := plainMachine(t, spec)
 
-	got, err := file.Verify(SchemeEd25519Sign, pub, "", testFP)
+	got, err := file.Verify(pub, "", testFP)
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
@@ -193,7 +193,7 @@ func TestMachineFile_SignedWithoutProvenanceStillVerifiesAndReadsAsUnreported(t 
 	spec := machSpec{}
 	file, pub := plainMachine(t, spec)
 
-	got, err := file.Verify(SchemeEd25519Sign, pub, "", testFP)
+	got, err := file.Verify(pub, "", testFP)
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}

@@ -29,9 +29,8 @@ type VerifiedPair struct {
 // WithExpectedProductID, WithRequireEncrypted and WithRequireExpiry, and a
 // trusted clock.
 //
-// The key set must hold the account's Ed25519 keys, and the machine file must
-// be Ed25519-signed (SchemeEd25519Sign); an RSA/ECDSA-signed machine file is
-// verified with (*MachineFile).Verify and its own public key.
+// The key set must hold the account's ML-DSA-87 keys; both files are signed
+// with them (each with its own context string).
 //
 // The key set must be compiled into your build — see GetSigningKeySet for why
 // a set fetched at runtime is not a trust anchor.
@@ -52,7 +51,7 @@ func VerifyLicenseAndMachine(licensePEM, machinePEM, licenseKey, fingerprint str
 	if err != nil {
 		return nil, err
 	}
-	mach, err := machFile.VerifyWithKeySetOptions(SchemeEd25519Sign, keys, licenseKey, fingerprint, opts...)
+	mach, err := machFile.VerifyWithKeySetOptions(keys, licenseKey, fingerprint, opts...)
 	if err != nil {
 		return nil, err
 	}

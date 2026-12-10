@@ -6,31 +6,38 @@ package tamga
 
 import "encoding/json"
 
-// LicenseScheme is the signing scheme used for license/machine checkout
-// files (checkout_license.go, checkout_machine.go) and — always, regardless
-// of this value — machine offline proofs (proof.go). The wire field
-// (license.scheme / policy.scheme) is a nullable string; an empty/unset
-// value means "legacy plain/unsigned key" and has no corresponding
-// constant here.
+// LicenseScheme is the signing scheme of a license or policy
+// (license.scheme / policy.scheme on the wire). ML-DSA-87 (FIPS 204) is the
+// only scheme Tamga produces or accepts, for license files, machine files,
+// offline proofs and signed validation responses alike; a null scheme means
+// the same thing as SchemeMLDSA87Sign (see ResolveScheme).
+//
+// It is an open string type on purpose: a scheme this SDK does not know
+// decodes and round-trips as itself instead of failing the whole response.
+// The server answers 422 SCHEME_NOT_SUPPORTED (ErrSchemeNotSupported) when a
+// caller tries to set any other value.
 type LicenseScheme string
 
 const (
-	// SchemeEd25519Sign is Ed25519. The machine-file default when a
-	// license has no scheme set (Tamga API protocol specification §10).
-	SchemeEd25519Sign LicenseScheme = "ED25519_SIGN"
-	// SchemeRSA2048PKCS1Sign is RSA-2048 PKCS#1 v1.5 / SHA-256.
-	SchemeRSA2048PKCS1Sign LicenseScheme = "RSA_2048_PKCS1_SIGN"
-	// SchemeRSA2048PKCS1PSSSign is RSA-2048 PSS / SHA-256.
-	SchemeRSA2048PKCS1PSSSign LicenseScheme = "RSA_2048_PKCS1_PSS_SIGN"
-	// SchemeECDSAP256Sign is ECDSA P-256 / SHA-256 (ASN.1 DER signature).
-	SchemeECDSAP256Sign LicenseScheme = "ECDSA_P256_SIGN"
-	// SchemeRSA2048JWTRS256 is an RS256-signed JWT. Modeled for
-	// completeness only: explicitly rejected client-side for machine
-	// checkout verification (checkout_machine.go) before any crypto is
-	// attempted, mirroring the server's own 422 SCHEME_NOT_SUPPORTED for
-	// this scheme specifically — never dispatched to a verifier.
-	SchemeRSA2048JWTRS256 LicenseScheme = "RSA_2048_JWT_RS256"
+	// SchemeMLDSA87Sign is ML-DSA-87 (FIPS 204, pure, with a context string
+	// per signed format), the only supported scheme.
+	SchemeMLDSA87Sign LicenseScheme = "ML_DSA_87_SIGN"
 )
+
+// ResolveScheme turns the nullable wire value (License.Attributes.Scheme,
+// PolicyAttributes.Scheme) into a LicenseScheme: nil or empty means
+// SchemeMLDSA87Sign, anything else is returned verbatim, known or not. It
+// never fails, so reading a resource never depends on the scheme string.
+func ResolveScheme(raw *string) LicenseScheme {
+	if raw == nil || *raw == "" {
+		return SchemeMLDSA87Sign
+	}
+	return LicenseScheme(*raw)
+}
+
+// Supported reports whether the scheme is one this SDK can verify, i.e.
+// SchemeMLDSA87Sign.
+func (s LicenseScheme) Supported() bool { return s == SchemeMLDSA87Sign }
 
 // OverageStrategy controls how far over policy.max_* a machine/core/
 // memory/disk/process count is still permitted before validation fails

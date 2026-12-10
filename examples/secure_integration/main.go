@@ -7,7 +7,7 @@
 //	go run ./examples/secure_integration \
 //	  -account acct-123 -key LICENSE-KEY -product <product-uuid> \
 //	  -fingerprint this-machine-fingerprint \
-//	  -signing-keys <base64-ed25519-pubkey>[,<older-pubkey>...] \
+//	  -signing-keys <base64-ml-dsa-87-pubkey>[,<older-pubkey>...] \
 //	  -license-file app.lic -machine-file app.machine
 package main
 
@@ -30,7 +30,7 @@ func main() {
 		key         = flag.String("key", "", "license key (required)")
 		productID   = flag.String("product", "", "the product this build serves (required)")
 		fingerprint = flag.String("fingerprint", "", "this machine's fingerprint (required)")
-		signingKeys = flag.String("signing-keys", "", "comma-separated base64 Ed25519 public keys, current and retired (required)")
+		signingKeys = flag.String("signing-keys", "", "comma-separated base64 SPKI DER ML-DSA-87 public keys, current and retired (required)")
 		licenseFile = flag.String("license-file", "", "path of the .lic file (required)")
 		machineFile = flag.String("machine-file", "", "path of the .machine file (required)")
 		baseURL     = flag.String("base-url", "", "override the API base URL")

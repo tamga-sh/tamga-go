@@ -7,13 +7,12 @@
 //
 //	go run ./examples/checkout_license \
 //	  -account acct-123 -key lic-abc123 -license lic-id \
-//	  -pubkey <base64 32-byte Ed25519 public key> \
+//	  -pubkey <base64 SPKI DER ML-DSA-87 public key> \
 //	  [-encrypt]
 package main
 
 import (
 	"context"
-	"crypto/ed25519"
 	"encoding/base64"
 	"flag"
 	"fmt"
@@ -27,18 +26,21 @@ func main() {
 		accountID = flag.String("account", "", "Tamga account ID (required)")
 		key       = flag.String("key", "", "license key, used both as the auth credential and (if -encrypt) the decryption key (required)")
 		licenseID = flag.String("license", "", "license ID to check out (required)")
-		pubKeyB64 = flag.String("pubkey", "", "base64-encoded 32-byte Ed25519 public key for this account (required)")
+		pubKeyB64 = flag.String("pubkey", "", "base64-encoded SPKI DER ML-DSA-87 public key for this account, from GET /signing-keys or the account page (required)")
 		encrypt   = flag.Bool("encrypt", false, "request an AES-256-GCM-encrypted checkout file")
 	)
 	flag.Parse()
 	if *accountID == "" || *key == "" || *licenseID == "" || *pubKeyB64 == "" {
 		log.Fatal("usage: checkout_license -account <account-id> -key <license-key> -license <license-id> -pubkey <base64-pubkey> [-encrypt]")
 	}
-	pubKeyBytes, err := base64.StdEncoding.DecodeString(*pubKeyB64)
-	if err != nil || len(pubKeyBytes) != ed25519.PublicKeySize {
-		log.Fatalf("-pubkey must be a base64-encoded 32-byte Ed25519 public key: %v", err)
+	pubKeyDER, err := base64.StdEncoding.DecodeString(*pubKeyB64)
+	if err != nil {
+		log.Fatalf("-pubkey must be base64: %v", err)
 	}
-	pubKey := ed25519.PublicKey(pubKeyBytes)
+	pubKey, err := tamga.ParsePKIXPublicKey(pubKeyDER)
+	if err != nil {
+		log.Fatalf("-pubkey must be a 2614-byte ML-DSA-87 SubjectPublicKeyInfo: %v", err)
+	}
 
 	client, err := tamga.New(*accountID, tamga.WithLicenseKey(*key))
 	if err != nil {
@@ -56,7 +58,7 @@ func main() {
 
 	// Verify + decrypt fully offline — no further network access needed
 	// from this point on. licenseKey is only used for the encrypted
-	// (aes-256-gcm+ed25519) variant; pass "" for a plain file.
+	// (aes-256-gcm+ml-dsa-87) variant; pass "" for a plain file.
 	licenseKeyForDecrypt := ""
 	if *encrypt {
 		licenseKeyForDecrypt = *key

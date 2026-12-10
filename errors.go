@@ -217,9 +217,8 @@ var (
 	ErrDatasetInvalid      = &APIError{HTTPStatus: 422, Err: Error{Code: "DATASET_INVALID"}}
 	// ErrSigningKeyMissing: the account holds no signing key for the
 	// operation — a license or machine check-out, or an offline proof —
-	// and the server refuses (422) rather than signing with nothing. Pre-
-	// patch servers signed anyway and stamped UnpublishedSigningKeyID into
-	// the file. Not retryable: an operator rotates a key in.
+	// and the server refuses (422) rather than signing with nothing. Not
+	// retryable: an operator rotates a key in.
 	ErrSigningKeyMissing = &APIError{HTTPStatus: 422, Err: Error{Code: "SIGNING_KEY_MISSING"}}
 
 	// ErrBodyInvalid: the server refused a validation request body — an
@@ -335,12 +334,20 @@ var (
 	ErrFingerprintRequired = errors.New("tamga: machine fingerprint is required to decrypt an encrypted machine file")
 	// ErrUnsupportedAlgorithm is returned by every verifying entry point —
 	// (*LicenseFile).Verify and VerifyWithKeySet, (*MachineFile).Verify and
-	// VerifyWithKeySet — when the file's alg is not a recognized "+v2"
-	// value. It is the FIRST check each of them makes, before any key is
-	// consulted or any signature checked, so a pre-v2 or unknown file is
-	// reported identically from every entry point and never as
-	// ErrInvalidSignature (D17).
+	// VerifyWithKeySet — when the file's alg is not exactly
+	// AlgBase64MLDSA87 or AlgAES256GCMMLDSA87. It is the FIRST check each
+	// of them makes, before any key is consulted or any signature checked, so
+	// a file from a server older than 0.6.0 (any other alg, "+v2" included) or an
+	// unknown one is reported identically from every entry point and never as
+	// ErrInvalidSignature.
 	ErrUnsupportedAlgorithm = errors.New("tamga: unsupported checkout file algorithm")
+	// ErrCertificateLabel is returned by ParseLicenseFile and
+	// ParseMachineFile when the certificate's BEGIN/END lines are not the
+	// ones for the kind the caller asked to parse — a machine file handed to
+	// ParseLicenseFile, or the reverse. The label is not signed, so it never
+	// selects how a file is verified: the caller's choice of parser does,
+	// and a label that disagrees with it is a rejection.
+	ErrCertificateLabel = errors.New("tamga: the certificate's BEGIN/END label is not the expected kind")
 	// ErrDecryptionFailed is returned when the signature VERIFIED and the
 	// AES-256-GCM open then failed. After a good signature that can only
 	// mean the wrong license key — or, for a machine file, the wrong

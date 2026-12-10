@@ -2,11 +2,7 @@ package tamga
 
 import (
 	"context"
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/rsa"
-	"crypto/x509"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -177,18 +173,16 @@ type MachinePayload struct {
 // Verify orchestrates the full verify -> decrypt -> parse pipeline for an
 // offline .machine file.
 //
-// scheme MUST come from the governing license's own Scheme field — never
-// guessed by parsing f.Alg's suffix, which cannot safely disambiguate
-// RSA_2048_PKCS1_SIGN from RSA_2048_JWT_RS256 (both would produce an
-// "rsa-sha256"-suffixed alg string server-side); trusting attacker-
-// influenced input to select a crypto primitive is an algorithm-confusion
-// risk regardless of whether disambiguation happens to be possible. If the
-// license has no Scheme set, pass SchemeEd25519Sign — the server's own
-// default when generating a machine file for an unset scheme.
-//
-// pub must be the concrete key type matching scheme: ed25519.PublicKey for
-// SchemeEd25519Sign, *rsa.PublicKey for SchemeRSA2048PKCS1Sign/
-// SchemeRSA2048PKCS1PSSSign, or *ecdsa.PublicKey for SchemeECDSAP256Sign.
+// pub is the account's ML-DSA-87 public key. Machine files, like license
+// files, are always signed with it (a 4627-byte ML-DSA-87 signature, made
+// with the context string "tamga/machine-file/v1", so a licence-file
+// signature over the same bytes does not verify here): there is no
+// per-licence signing scheme any more, so there is no scheme argument and
+// nothing in the file's own alg string selects the primitive. The alg is
+// matched exactly against the two values the server issues
+// (AlgBase64MLDSA87, AlgAES256GCMMLDSA87) and read only to learn whether
+// enc is encrypted; any other alg is ErrUnsupportedAlgorithm, before any
+// crypto runs.
 //
 // licenseKey/fingerprint are required to decrypt an encrypted
 // (aes-256-gcm+...) file — both are needed to re-derive the HKDF key (see
@@ -209,20 +203,15 @@ type MachinePayload struct {
 // error. The fingerprint binding still bounds an encrypted file to one
 // machine regardless.
 //
-// ⚠️ SchemeRSA2048JWTRS256 is rejected up front — before any parsing or
-// crypto primitive is invoked — with an error matching ErrSchemeNotSupported,
-// mirroring the server's own 422 SCHEME_NOT_SUPPORTED for this scheme
-// specifically. Reuses the same "sign over the base64 string, not decoded
-// bytes" convention as checkout_license.go — see that file's Verify doc
-// comment for the gotcha this shares.
+// Reuses the same "sign over the base64 string, not decoded bytes"
+// convention as checkout_license.go — see that file's Verify doc comment for
+// the gotcha this shares.
 //
 // One key only, with the same rotation caveat (*LicenseFile).Verify
 // carries: VerifyWithKeySet (checkout_key_set.go) is the rotation-aware
-// equivalent for Ed25519-signed files. RSA and ECDSA machine files are
-// signed with keys the server never publishes and never rotates, so this
-// method remains the only way to verify one — and the only one needed.
-func (f *MachineFile) Verify(scheme LicenseScheme, pub crypto.PublicKey, licenseKey, fingerprint string) (*MachinePayload, error) {
-	return f.VerifyWithOptions(scheme, pub, licenseKey, fingerprint)
+// equivalent.
+func (f *MachineFile) Verify(pub *mldsa.PublicKey, licenseKey, fingerprint string) (*MachinePayload, error) {
+	return f.VerifyWithOptions(pub, licenseKey, fingerprint)
 }
 
 // VerifyWithOptions is Verify with caller-chosen checks. Of the VerifyOption
@@ -237,43 +226,19 @@ func (f *MachineFile) Verify(scheme LicenseScheme, pub crypto.PublicKey, license
 // license_id and policy_id is ErrInvalidPayload, at every verify entry point:
 // the server has signed both since 2026-09-06, so an older cached file must be
 // checked out again.
-func (f *MachineFile) VerifyWithOptions(scheme LicenseScheme, pub crypto.PublicKey, licenseKey, fingerprint string, opts ...VerifyOption) (*MachinePayload, error) {
+func (f *MachineFile) VerifyWithOptions(pub *mldsa.PublicKey, licenseKey, fingerprint string, opts ...VerifyOption) (*MachinePayload, error) {
 	cfg := newVerifyConfig(opts)
-	if scheme == SchemeRSA2048JWTRS256 {
-		return nil, ErrSchemeNotSupported
-	}
 
-	// Alg parse + suffix cross-check (defense in depth): the file's own
-	// alg string must be a well-formed v2 "<encoding>+<suffix>+v2" triple
-	// declaring the suffix expected for the caller-supplied scheme, e.g.
-	// "base64+ed25519+v2" for SchemeEd25519Sign. This never substitutes
-	// for the scheme parameter itself as the source of truth (see Verify's
-	// doc comment for why alg's suffix alone can't safely disambiguate
-	// RSA_2048_PKCS1_SIGN from RSA_2048_JWT_RS256) — it only catches a
-	// caller passing a scheme that doesn't match the file it actually
-	// downloaded, before any crypto primitive runs.
-	encPrefix, algSuffix, err := parseMachineFileAlg(f.Alg)
+	encPrefix, err := parseMachineFileAlg(f.Alg)
 	if err != nil {
 		return nil, err
-	}
-	expectedSuffix, err := schemeAlgSuffix(scheme)
-	if err != nil {
-		return nil, err
-	}
-	if algSuffix != expectedSuffix {
-		return nil, fmt.Errorf("tamga: machine file declares alg suffix %q, expected %q for scheme %s", algSuffix, expectedSuffix, scheme)
 	}
 
 	sigBytes, err := base64.StdEncoding.DecodeString(f.Sig)
 	if err != nil {
 		return nil, fmt.Errorf("tamga: invalid base64 in machine file signature: %w", err)
 	}
-
-	verified, err := verifyMachineFileSignature(scheme, pub, []byte(f.Enc), sigBytes)
-	if err != nil {
-		return nil, err
-	}
-	if !verified {
+	if !internalcrypto.VerifyMLDSA87(pub, internalcrypto.ContextMachineFile, []byte(f.Enc), sigBytes) {
 		return nil, ErrInvalidSignature
 	}
 
@@ -283,18 +248,16 @@ func (f *MachineFile) VerifyWithOptions(scheme LicenseScheme, pub crypto.PublicK
 	// file's own body pick its parser.
 	//
 	// ⚠️ alg is NOT covered by the signature: the server signs enc's bytes
-	// and nothing else, so alg is authenticated only as far as the suffix
-	// cross-check above takes it, and the encoding prefix is not
-	// authenticated at all. Holder of a validly-signed file can therefore
-	// flip the prefix and force the other branch to run over the same
-	// still-valid enc. That is currently harmless because the two wire
-	// formats have disjoint alphabets — a dot-joined enc is never valid
-	// standalone base64, and a base64 blob never contains the dot
-	// splitEncryptedEnc needs — so each branch rejects the other's input
-	// outright. Note that this is a property of the two encodings, not a
-	// cryptographic binding; a third encoding without that incompatibility
-	// would need the encrypted/plain bit moved inside the signed meta
-	// claims server-side to stay safe.
+	// and nothing else, so the encoding prefix is not authenticated. Holder
+	// of a validly-signed file can therefore flip the prefix and force the
+	// other branch to run over the same still-valid enc. That is currently
+	// harmless because the two wire formats have disjoint alphabets — a
+	// dot-joined enc is never valid standalone base64, and a base64 blob
+	// never contains the dot splitEncryptedEnc needs — so each branch
+	// rejects the other's input outright. Note that this is a property of
+	// the two encodings, not a cryptographic binding; a third encoding
+	// without that incompatibility would need the encrypted/plain bit moved
+	// inside the signed meta claims server-side to stay safe.
 	return f.finishVerify(encPrefix, licenseKey, fingerprint, cfg)
 }
 
@@ -363,10 +326,10 @@ func (f *MachineFile) payloadFrom(plaintext []byte, fingerprint string, cfg veri
 		return nil, fmt.Errorf("tamga: invalid JSON in decoded machine file payload: %w", err)
 	}
 
-	// Same second line behind the alg gate as the license-file path: a v2
-	// file always carries meta (check_out_machine.rs builds it
-	// unconditionally), so reaching the expiry check with nothing to check
-	// means the file is not what its own +v2 marker claims.
+	// Same second line behind the alg gate as the license-file path: a file
+	// always carries meta (check_out_machine.rs builds it unconditionally),
+	// so reaching the expiry check with nothing to check means the file is
+	// not what its alg claims.
 	if payload.Meta == nil {
 		return nil, ErrMissingClaims
 	}
@@ -422,46 +385,23 @@ func (f *MachineFile) now() int64 {
 	return time.Now().Unix()
 }
 
-// machineFileAlgV2Marker is the trailing format-version marker every
-// server-issued machine file carries: machine_file_alg_str formats
-// "<encoding>+<signing suffix>+v2".
-const machineFileAlgV2Marker = "v2"
-
-// parseMachineFileAlg splits a machine file's alg string into its encoding
-// prefix and signing suffix, rejecting anything that does not carry the v2
-// marker.
-//
-// Both halves can contain the hyphen the segments are otherwise built from
-// ("aes-256-gcm", "rsa-pss-sha256"), so the split is anchored on the FIRST
-// and LAST "+" and never on a hyphen or a fixed segment index. An equality
-// test against the whole post-first-"+" remainder is what was wrong here
-// before: "base64+ed25519+v2" left "ed25519+v2", which never equals
-// "ed25519", so every file the server actually issues was rejected.
-//
-// A file with no "+v2" is refused rather than tolerated. A v1 file carried
-// no meta.exp inside the signed payload and derived its AES key by
-// zero-padding the license key instead of through HKDF; accepting one
-// silently reinstates both weaknesses (see AlgBase64Ed25519's comment in
-// checkout_license.go for the same rule on the license side). A substring
-// "contains v2" test is not equivalent — it also accepts
-// "base64+ed25519+v3" and "base64+ed25519+v2junk".
-func parseMachineFileAlg(alg string) (encPrefix, signSuffix string, err error) {
-	encPrefix, rest, ok := strings.Cut(alg, "+")
-	if !ok {
-		return "", "", fmt.Errorf("%w: machine file algorithm %q", ErrUnsupportedAlgorithm, alg)
+// parseMachineFileAlg maps a machine file's alg string to its encoding
+// prefix. Only the two exact values the server issues are accepted:
+// "base64+ml-dsa-87" and "aes-256-gcm+ml-dsa-87". Any other alg, including
+// every "+v2" alg, was issued by a server older than API 0.6.0 and is
+// ErrUnsupportedAlgorithm — never a fallback to another
+// verifier. The comparison is exact, not a prefix or substring test, so
+// "base64+ml-dsa-87+v2" or "base64+ml-dsa-87junk" are refused too.
+func parseMachineFileAlg(alg string) (encPrefix string, err error) {
+	switch alg {
+	case AlgBase64MLDSA87:
+		return "base64", nil
+	case AlgAES256GCMMLDSA87:
+		return "aes-256-gcm", nil
+	default:
+		return "", fmt.Errorf("%w: machine file alg %q is not %q or %q (issued before API 0.6.0, or unknown)",
+			ErrUnsupportedAlgorithm, alg, AlgBase64MLDSA87, AlgAES256GCMMLDSA87)
 	}
-	sep := strings.LastIndex(rest, "+")
-	if sep < 0 {
-		return "", "", fmt.Errorf("%w: machine file algorithm %q has no +%s format marker (pre-v2 file)", ErrUnsupportedAlgorithm, alg, machineFileAlgV2Marker)
-	}
-	signSuffix, marker := rest[:sep], rest[sep+1:]
-	if marker != machineFileAlgV2Marker {
-		return "", "", fmt.Errorf("%w: machine file algorithm %q has no +%s format marker (pre-v2 file)", ErrUnsupportedAlgorithm, alg, machineFileAlgV2Marker)
-	}
-	if encPrefix == "" || signSuffix == "" {
-		return "", "", fmt.Errorf("%w: machine file algorithm %q", ErrUnsupportedAlgorithm, alg)
-	}
-	return encPrefix, signSuffix, nil
 }
 
 // splitEncryptedEnc splits an encrypted machine file's enc field into its
@@ -511,98 +451,19 @@ func splitEncryptedEnc(enc string) (nonce, ciphertextAndTag []byte, err error) {
 	return nonce, ciphertextAndTag, nil
 }
 
-// schemeAlgSuffix maps a LicenseScheme to its expected alg suffix, per the
-// server's own scheme-to-alg-suffix mapping. Note both SchemeRSA2048PKCS1Sign
-// and SchemeRSA2048JWTRS256 map to the same "rsa-sha256" suffix
-// server-side — exactly why algorithm selection in Verify is driven by the
-// caller-supplied scheme parameter, never by parsing the file's
-// self-declared alg string: a self-declared string can't disambiguate
-// those two schemes, and trusting untrusted input to select a crypto
-// primitive is an algorithm-confusion risk regardless. SchemeRSA2048JWTRS256
-// itself never reaches here — Verify rejects it before this cross-check
-// runs — but is still mapped for completeness/documentation.
-func schemeAlgSuffix(scheme LicenseScheme) (string, error) {
-	switch scheme {
-	case SchemeEd25519Sign:
-		return "ed25519", nil
-	case SchemeRSA2048PKCS1Sign, SchemeRSA2048JWTRS256:
-		return "rsa-sha256", nil
-	case SchemeRSA2048PKCS1PSSSign:
-		return "rsa-pss-sha256", nil
-	case SchemeECDSAP256Sign:
-		return "ecdsa-p256", nil
-	default:
-		return "", fmt.Errorf("tamga: unrecognized license scheme %q", scheme)
-	}
-}
-
-// verifyMachineFileSignature dispatches to the algorithm-specific
-// verifier for scheme, returning (false, nil) — not an error — for an
-// ordinary signature-verification failure (wrong key, tampered message),
-// versus a non-nil error only for a structurally wrong pub type (including
-// a typed-nil pointer, explicitly guarded below since a nil *rsa.PublicKey/
-// *ecdsa.PublicKey would otherwise pass its type assertion and panic
-// inside the stdlib verifier) or an already-rejected scheme (defensive:
-// Verify already rejects SchemeRSA2048JWTRS256 before calling this).
-func verifyMachineFileSignature(scheme LicenseScheme, pub crypto.PublicKey, message, sig []byte) (bool, error) {
-	switch scheme {
-	case SchemeEd25519Sign:
-		pubKey, ok := pub.(ed25519.PublicKey)
-		if !ok {
-			return false, fmt.Errorf("tamga: Verify: scheme %s requires an ed25519.PublicKey, got %T", scheme, pub)
-		}
-		return internalcrypto.VerifyEd25519(pubKey, message, sig), nil
-	case SchemeRSA2048PKCS1Sign:
-		pubKey, ok := pub.(*rsa.PublicKey)
-		if !ok || pubKey == nil {
-			return false, fmt.Errorf("tamga: Verify: scheme %s requires a non-nil *rsa.PublicKey, got %T", scheme, pub)
-		}
-		return internalcrypto.VerifyRSAPKCS1v15(pubKey, message, sig) == nil, nil
-	case SchemeRSA2048PKCS1PSSSign:
-		pubKey, ok := pub.(*rsa.PublicKey)
-		if !ok || pubKey == nil {
-			return false, fmt.Errorf("tamga: Verify: scheme %s requires a non-nil *rsa.PublicKey, got %T", scheme, pub)
-		}
-		return internalcrypto.VerifyRSAPSS(pubKey, message, sig) == nil, nil
-	case SchemeECDSAP256Sign:
-		pubKey, ok := pub.(*ecdsa.PublicKey)
-		if !ok || pubKey == nil {
-			return false, fmt.Errorf("tamga: Verify: scheme %s requires a non-nil *ecdsa.PublicKey, got %T", scheme, pub)
-		}
-		return internalcrypto.VerifyECDSA(pubKey, message, sig), nil
-	case SchemeRSA2048JWTRS256:
-		// Unreachable: Verify rejects this scheme before calling here.
-		// Defensive typed error (not a panic) so a future refactor that
-		// moves or conditions that early rejection fails safe rather than
-		// panicking on attacker-controlled input.
-		return false, ErrSchemeNotSupported
-	default:
-		return false, fmt.Errorf("tamga: unrecognized license scheme %q", scheme)
-	}
-}
-
-// ParsePKIXPublicKey is a re-export of x509.ParsePKIXPublicKey, for callers
-// that already hold a SubjectPublicKeyInfo (SPKI) DER blob and would
-// otherwise import crypto/x509 purely for this one call.
+// ParsePKIXPublicKey parses a SubjectPublicKeyInfo (SPKI) DER blob into the
+// *mldsa.PublicKey that (*LicenseFile).Verify and (*MachineFile).Verify take.
 //
-// ⚠️ It is SPKI-only, and the Tamga API does not publish every account key
-// as SPKI — so this is a convenience for keys you already know to be SPKI,
-// not a general-purpose loader for (*MachineFile).Verify. Specifically:
+// It accepts exactly what the server publishes — the 2614-byte SPKI of an
+// ML-DSA-87 key (the fixed 22-byte id-ml-dsa-87 prefix, OID
+// 2.16.840.1.101.3.4.3.19, then the 2592-byte raw key) — and refuses anything
+// else: another ML-DSA parameter set, any classical key, a bare raw key,
+// trailing bytes, a wrong length. The key arrives as standard base64
+// (`mlDsa87PublicKey` on the
+// account, `publicKey` on a signing-keys row); decode it first:
 //
-//   - An ECDSA P-256 account key is a raw 65-byte uncompressed SEC1 point
-//     (0x04 || X || Y), not a DER structure at all. This function cannot
-//     read it and neither can any other crypto/x509 entry point; parse it
-//     with ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw) instead
-//     (see examples/checkout_machine).
-//   - An RSA-2048 account key may arrive as PKCS#1 RSAPublicKey DER (270
-//     bytes) or as SPKI (294 bytes), depending on which endpoint served it.
-//     Use x509.ParsePKCS1PublicKey for the first; only the second parses
-//     here.
-//   - An Ed25519 account key is the raw 32 bytes; convert with
-//     ed25519.PublicKey(b).
-//
-// Verify itself takes the parsed key, so it is unaffected by any of this —
-// the encoding is entirely the caller's side of the boundary.
-func ParsePKIXPublicKey(der []byte) (crypto.PublicKey, error) {
-	return x509.ParsePKIXPublicKey(der)
+//	der, err := base64.StdEncoding.DecodeString(publicKeyB64)
+//	pub, err := tamga.ParsePKIXPublicKey(der)
+func ParsePKIXPublicKey(der []byte) (*mldsa.PublicKey, error) {
+	return internalcrypto.ParseSPKI(der)
 }

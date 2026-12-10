@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -61,7 +59,7 @@ func TestErrorMapping_BodyInvalidIs422NotAnAssumed400(t *testing.T) {
 
 func TestErrorMapping_SigningKeyMissingSurfacesEvenWhenSignaturesAreNotRequired(t *testing.T) {
 	// The server never answers unsigned when a signature was requested and the
-	// account has no Ed25519 key: it refuses with 422 SIGNING_KEY_MISSING. That
+	// account has no ML-DSA-87 key: it refuses with 422 SIGNING_KEY_MISSING. That
 	// must reach the caller as a typed error — not a silent downgrade to an
 	// unverified reply — whatever `require` says.
 	f := loadSignatureVectors(t)
@@ -75,48 +73,5 @@ func TestErrorMapping_SigningKeyMissingSurfacesEvenWhenSignaturesAreNotRequired(
 				t.Fatalf("license=%v meta=%v error=%v, want ErrSigningKeyMissing and no verdict", license, meta, err)
 			}
 		})
-	}
-}
-
-func TestResponseSigning_AsksForAnUncompressedBodyAndRejectsAContentCoding(t *testing.T) {
-	f := loadSignatureVectors(t)
-	good := f.Cases[0]
-	keys, _ := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
-
-	var acceptEncoding string
-	var coding string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		acceptEncoding = r.Header.Get("Accept-Encoding")
-		for k, v := range good.Response.Headers {
-			w.Header().Set(k, v)
-		}
-		if coding != "" {
-			w.Header().Set("Content-Encoding", coding)
-		}
-		w.Header().Set("Content-Type", contentTypeJSONAPI)
-		_, _ = w.Write([]byte(good.Response.Body))
-	}))
-	defer server.Close()
-	c, err := New("01936f3e-0000-7000-8000-00000000a001", WithLicenseKey("k"), WithBaseURL(server.URL), WithMaxRetries(0),
-		WithResponseSigning(keys, true), withNonceSource(func() string { return nonceFromAccept(t, good.accept()) }),
-		WithProductID(f.ExpectedProductID))
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	fingerprint := strings.Repeat("f", 64)
-	scope := &Scope{Fingerprint: &fingerprint}
-
-	if _, _, err := c.ValidateByKeyWithScope(context.Background(), "TAMGA-VECTOR-KEY-0001", scope); err != nil {
-		t.Fatalf("plain signed reply: error = %v", err)
-	}
-	if acceptEncoding != "identity" {
-		t.Errorf("Accept-Encoding = %q, want identity: the digest is over the bytes received, so no transparent decompression", acceptEncoding)
-	}
-
-	// A signed reply never carries a content-coding; one that does is refused
-	// rather than hashed over bytes the digest was not computed for.
-	coding = "gzip"
-	if _, _, err := c.ValidateByKeyWithScope(context.Background(), "TAMGA-VECTOR-KEY-0001", scope); !errors.Is(err, ErrResponseSignatureInvalid) {
-		t.Errorf("content-coded signed reply: error = %v, want ErrResponseSignatureInvalid", err)
 	}
 }

@@ -21,8 +21,71 @@ The import path is the module path — there is no `pkg/` nesting, and the packa
 import "github.com/tamga-sh/tamga-go"
 ```
 
-Requires Go 1.26 or newer (the `go` directive in `go.mod`; Go 1.25 is end-of-life upstream). The one
-external dependency is `golang.org/x/crypto`, for HKDF.
+Requires Go 1.27 or newer (the `go` directive in `go.mod`): signatures are verified with the
+standard library's `crypto/mldsa`, which first shipped in Go 1.27. The one external dependency is
+`golang.org/x/crypto`, for HKDF.
+
+## Upgrading to 1.7.0 (ML-DSA-87)
+
+Tamga signs everything with **ML-DSA-87** (FIPS 204, the post-quantum lattice signature) and
+nothing else, and this SDK now verifies only that. The Ed25519, RSA and ECDSA P-256 verifiers of
+1.6.x are removed, not deprecated, and an old `alg`, proof or scheme is a verification error,
+never a fallback. Upgrade the SDK together with the server release that moved to ML-DSA-87.
+
+- **Go 1.27 or newer is required** (it was 1.26): `crypto/mldsa` is new in Go 1.27.
+- **Embed the account's new ML-DSA-87 public key** in your application. Read it once from
+  `GET /v1/accounts/{id}/signing-keys` (the `publicKey` of the `ml_dsa_87` entry, base64 of a
+  2614-byte SPKI DER) and build the set with `NewSigningKeySetFromPublicKeys`, or pass the parsed
+  `*mldsa.PublicKey` from `tamga.ParsePKIXPublicKey` to `Verify`. Your old Ed25519, RSA or P-256
+  key verifies nothing any more.
+- **Files, proofs and keys made before the server upgrade no longer verify.** Check out fresh
+  `.lic` and `.machine` files after it; cached ones fail with `ErrUnsupportedAlgorithm`. Offline
+  proofs are `v3.` only (`VerifyOfflineProofV3`, `OfflineProofResult.Proof`); `v1x0.` and `v2.`
+  proofs and `meta.proof_v2` are gone.
+- **Signed validation replies moved into the body.** `WithResponseSigning` asks with
+  `Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="…"`; a signed 2xx reply is
+  `{"meta":{"signed":{…}}}` and the SDK hands you the verified inner body. The response no longer
+  carries `Content-Digest` / `Signature-Input` / `Signature` headers.
+- **Source changes:** `MachineFile.Verify`, `VerifyWithOptions`, `VerifyWithKeySet` and
+  `VerifyWithKeySetOptions` no longer take a scheme argument. Public keys are `*mldsa.PublicKey`.
+  New: `AlgBase64MLDSA87`, `AlgAES256GCMMLDSA87`, `SchemeMLDSA87Sign`, `ResolveScheme`,
+  `LicenseScheme.Supported`, `KeyIDFromSPKI`, and `VerifyOfflineProofV3` with `ProofV3Prefix`,
+  `ProofV3Expectation` and `ProofV3Payload` (the `ProofV2*` names). Removed: `AlgBase64Ed25519`,
+  `AlgAES256GCMEd25519`, every other `Scheme*` constant, `VerifyOfflineProof`,
+  `VerifyOfflineProofV2`, `ParseProof`, `ProofPrefix`, `OfflineProofResult.ProofV2`
+  (`OfflineProofResult.Proof` now holds the `v3.` proof), `UnpublishedSigningKeyID` and
+  `ErrSigningKeyNotPublished`. `KeyID` hashes the decoded SPKI DER with SHA-384.
+- **One failure verdict for key sets.** When no key in the set verifies a file or proof,
+  `VerifyWithKeySet` and `VerifyOfflineProofV3` return `ErrInvalidSignature` (its message lists the
+  set's kids) and never decode the unverified payload. `ErrUnknownSigningKey` and
+  `UnknownSigningKeyError` are removed; code that matched them should match
+  `ErrInvalidSignature`. Signed validation replies verify only under a live key: a fetched key
+  whose status is exactly `active` with no `retired` value, or a key you pinned with
+  `NewSigningKeySetFromPublicKeys`. New: `ErrCertificateLabel`, returned when a certificate's `BEGIN`/`END` label is not
+  the kind the parser expects.
+- A policy or license `scheme` is `ML_DSA_87_SIGN` or null (null means the same). Reading one with
+  any other value never fails; `tamga.ResolveScheme(scheme).Supported()` tells you whether it is
+  one this SDK can verify.
+
+### What is verified, and with which context
+
+Every ML-DSA-87 signature is made and verified with a FIPS 204 **context string** that names the
+format, so a signature made for one format never verifies as another. The context is chosen by the
+function you call, never read from the file: `(*LicenseFile).Verify*` always uses the licence-file
+context and `ParseLicenseFile` accepts only a `LICENSE FILE` label, and likewise for machine files,
+so a genuine machine file handed to the licence-file verifier is rejected.
+
+| Format | Context string | Verified by |
+|---|---|---|
+| `.lic` licence file | `tamga/license-file/v1` | `(*LicenseFile).Verify`, `VerifyWithOptions`, `VerifyWithKeySet[Options]` |
+| `.machine` machine file | `tamga/machine-file/v1` | `(*MachineFile).Verify`, `VerifyWithOptions`, `VerifyWithKeySet[Options]` |
+| `v3.` offline proof | `tamga/offline-proof/v3` | `VerifyOfflineProofV3` |
+| signed validation reply | `tamga/validation-response/v1` | `WithResponseSigning` |
+
+Public keys are a 2614-byte SPKI DER (the fixed 22-byte ML-DSA-87 prefix plus the 2592-byte raw
+key), signatures exactly 4627 bytes, and a key's `kid` is the first 8 bytes of SHA-384 over its SPKI
+DER in lower-case hex. A file's `alg` is not signed, so it is matched exactly against
+`base64+ml-dsa-87` / `aes-256-gcm+ml-dsa-87` before any signature work.
 
 ## Quickstart
 
@@ -150,7 +213,7 @@ the machine lifecycle, entitlement checks and a [secure integration](#secure-int
 
 ## Secure integration checklist
 
-An account has **one** Ed25519 signing key set for **all** its products, so a license file of
+An account has **one** ML-DSA-87 signing key set for **all** its products, so a license file of
 product A verifies, signature and all, inside product B unless you say which product you are.
 Every item below closes a gap that a default, minimal integration leaves open. The complete,
 compiling program is [`examples/secure_integration`](examples/secure_integration/main.go).
@@ -162,7 +225,7 @@ compiling program is [`examples/secure_integration`](examples/secure_integration
 4. **Require signed validation replies** — `WithResponseSigning(keys, true)`.
 5. **Gate features on signed data only** — the signed `entitlements` and `metadata`, never a
    JSON:API `included` block, which the signature does not cover.
-6. **Use offline proofs v2** with a verifier nonce in the dataset and a `maxAge`.
+6. **Use offline proofs v3** with a verifier nonce in the dataset and a `maxAge`.
 
 ```go
 // 1. Trust anchor: keys compiled into the build, current and retired.
@@ -202,7 +265,7 @@ if err != nil {
 fmt.Println(pair.License.Payload.Data.Attributes.Entitlements)
 ```
 
-Offline proofs v2 (6) are shown under [Offline proofs](#offline-proofs).
+Offline proofs (6) are shown under [Offline proofs](#offline-proofs).
 
 **Trust anchor rule.** A key set fetched at runtime (`ListSigningKeys`, `GetSigningKeySet`) is
 only trustworthy inside a backend **you** control. An application installed on a customer's
@@ -541,7 +604,7 @@ file by default (`CheckOutOptions.AllowPlain` opts out): a plain file is readabl
 copies to any machine, and a current server answers `422 ENCRYPTION_REQUIRED`
 (`tamga.ErrEncryptionRequired`) to a license key asking for one.
 
-`(*LicenseFile).VerifyWithOptions` checks the Ed25519 signature, decrypts if the file is
+`(*LicenseFile).VerifyWithOptions` checks the ML-DSA-87 signature (licence-file context), decrypts if the file is
 encrypted, and enforces — in this fixed order — the encryption requirement, the payload shape
 (`policy_id` and `product_id` must be present), the license key (a plain file's signed key must
 equal yours: `ErrLicenseKeyMismatch`), your expected product and policies (`ErrProductMismatch`,
@@ -572,7 +635,7 @@ model yet is never lost.
 package main
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"log"
@@ -580,14 +643,14 @@ import (
 	"github.com/tamga-sh/tamga-go"
 )
 
-func verifyLicenseFile(pemText string, accountPubKey ed25519.PublicKey, licenseKey, productID string) {
+func verifyLicenseFile(pemText string, accountPubKey *mldsa.PublicKey, licenseKey, productID string) {
 	file, err := tamga.ParseLicenseFile(pemText)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	// licenseKey decrypts an "aes-256-gcm+ed25519+v2" file, and is compared
-	// with the key a plain "base64+ed25519+v2" file carries.
+	// licenseKey decrypts an "aes-256-gcm+ml-dsa-87" file, and is
+	// compared with the key a plain "base64+ml-dsa-87" file carries.
 	payload, err := file.VerifyWithOptions(accountPubKey, licenseKey,
 		tamga.WithExpectedProductID(productID), tamga.WithRequireEncrypted(), tamga.WithRequireExpiry())
 
@@ -598,8 +661,8 @@ func verifyLicenseFile(pemText string, accountPubKey ed25519.PublicKey, licenseK
 			payload.Claims.ExpiresAt, payload.Data.Attributes.Status)
 	case errors.As(err, &expired):
 		fmt.Printf("file expired at %d — check out a fresh one\n", expired.ExpiresAt)
-	case errors.Is(err, tamga.ErrMissingClaims):
-		fmt.Println("pre-v2 file — re-issue it, there is no fallback path")
+	case errors.Is(err, tamga.ErrUnsupportedAlgorithm):
+		fmt.Println("file from a server that predates ML-DSA-87 — re-issue it, there is no fallback path")
 	case errors.Is(err, tamga.ErrInvalidSignature):
 		fmt.Println("forged or corrupted file")
 	default:
@@ -614,13 +677,12 @@ expired file.
 
 ### Machine files (`.machine`)
 
-Same envelope and the same v2 rules, with two differences. The signing algorithm is chosen by
-the governing license's own `Scheme` — never by parsing the file's self-declared `alg` — and
-decryption needs both the license key and the target machine's fingerprint.
+Same envelope and the same rules, with two differences: the signature is verified with the
+machine-file context (`tamga/machine-file/v1`), and decryption needs both the license key and the
+target machine's fingerprint.
 
-`Alg` is a three-part string, `<encoding>+<signing suffix>+v2`: `base64+ed25519+v2`,
-`aes-256-gcm+rsa-pss-sha256+v2`, and so on. The `+v2` marker is mandatory, exactly as it is for
-`.lic`.
+`Alg` is exactly `base64+ml-dsa-87` or `aes-256-gcm+ml-dsa-87`, matched in full before any
+signature work; there is no `+v2` suffix and no other algorithm.
 
 ```go
 file, err := tamga.ParseMachineFile(pemText)
@@ -628,10 +690,8 @@ if err != nil {
 	log.Fatal(err)
 }
 
-// scheme comes from the license, not the file. Pass tamga.SchemeEd25519Sign
-// when the license has no scheme set — that is the server's own default.
-// pub must match: ed25519.PublicKey, *rsa.PublicKey, or *ecdsa.PublicKey.
-payload, err := file.Verify(tamga.SchemeEd25519Sign, accountPubKey, licenseKey, fingerprint)
+// accountPubKey is the account's *mldsa.PublicKey (ML-DSA-87), compiled into your build.
+payload, err := file.Verify(accountPubKey, licenseKey, fingerprint)
 
 var expired *tamga.ExpiredError
 switch {
@@ -659,28 +719,29 @@ machine file checked out before that date is now rejected: check it out again.
 To bind a license file and its machine file to each other, use `VerifyLicenseAndMachine` (see the
 [checklist](#secure-integration-checklist)): it requires the machine's `license_id` to be the
 license's id (`ErrLicenseMismatch`) and the two `policy_id`s to agree (`ErrPolicyMismatch`).
-(That helper needs an Ed25519-signed machine file; RSA/ECDSA-signed ones go through `Verify`.)
 
-`tamga.ParsePKIXPublicKey(der)` is re-exported for loading a key from an SPKI DER blob without
-importing `crypto/x509` yourself — but note that **the API does not publish every account key as
-SPKI**, so it is not a general-purpose loader. An ECDSA P-256 key is a raw 65-byte uncompressed
-SEC1 point (`0x04 || X || Y`) that no `crypto/x509` entry point can read (use
-`ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)`); an RSA-2048 key may be
-PKCS#1 `RSAPublicKey` DER (270 bytes) or SPKI (294 bytes) depending on the endpoint that served
-it; an Ed25519 key is the raw 32 bytes. `examples/checkout_machine/main.go::parsePublicKey`
-handles all four cases and is the copy-paste source.
+`tamga.ParsePKIXPublicKey(der)` loads the account key from the 2614-byte SubjectPublicKeyInfo DER
+that `GET /v1/accounts/{id}/signing-keys` publishes (base64-decode its `publicKey` first). It is
+strict: it returns an `*mldsa.PublicKey` only for an ML-DSA-87 SPKI with the exact prefix and
+length, and refuses everything else (another ML-DSA parameter set, any classical key, a bare raw
+key, trailing bytes, a wrong length).
 
 ### Key rotation (`VerifyWithKeySet`)
 
-When an account rotates its Ed25519 signing key, a file signed **before** the rotation is still
-authentic — but against the single current key it fails with `ErrInvalidSignature`, the same
-error a forgery produces. A paying customer gets locked out and the error points support at the
-wrong problem.
+When an account rotates its ML-DSA-87 signing key, a file signed **before** the rotation is still
+authentic, but against the single current key it fails with `ErrInvalidSignature`. A paying
+customer gets locked out.
 
-`VerifyWithKeySet` verifies against every key in a set, so the two outcomes stop being the same
-error. **The set must be compiled into your build** — see the trust-anchor rule in the
-[checklist](#secure-integration-checklist): never build it from `GET /signing-keys` inside an
-application that runs on a customer's machine.
+`VerifyWithKeySet` verifies against every key in a set, so a file signed by a retired key that is
+still in the set verifies. **The set must be compiled into your build** — see the trust-anchor rule
+in the [checklist](#secure-integration-checklist): never build it from `GET /signing-keys` inside
+an application that runs on a customer's machine. Ship the new public key in a release *before*
+the account rotates, and keep the retired keys in the set.
+
+When no key in the set verifies the file, the answer is always `ErrInvalidSignature`, and its
+message lists the kids the set holds. The SDK never decodes or decrypts the unverified payload to
+guess whether the file was signed by a key your build lacks or forged: the `kid` inside it is
+attacker-controlled until a signature vouches for it, so both look the same.
 
 ```go
 // Current and retired keys, compiled in. A rotation adds a key; it never
@@ -691,8 +752,6 @@ if err != nil {
 }
 
 verified, err := file.VerifyWithKeySet(keys, licenseKey)
-
-var unknownKey *tamga.UnknownSigningKeyError
 switch {
 case err == nil:
 	if verified.Key.IsRetired() {
@@ -702,39 +761,30 @@ case err == nil:
 	}
 	fmt.Println(verified.Payload.Data.Attributes.Status)
 
-case errors.Is(err, tamga.ErrUnknownSigningKey):
-	// NOT a forgery. The file names a key this set does not hold, which is
-	// what a genuine post-rotation file looks like to a build that predates
-	// the rotation. The remedy is a release that carries the new public key
-	// — do not make the app fetch keys to cure it.
-	errors.As(err, &unknownKey)
-	log.Printf("build predates a rotation: file names %s, we hold %v", unknownKey.KeyID, unknownKey.Available)
-
-case errors.Is(err, tamga.ErrSigningKeyNotPublished):
-	// A pre-patch file: the account had published no Ed25519 key when it
-	// was issued, so it signed with the id of the empty string. A patched
-	// server publishes one from creation and refuses check-out with
-	// 422 SIGNING_KEY_MISSING instead, so a fresh checkout is the fix.
-	log.Print("pre-patch file signed with the empty-key id; request a fresh checkout")
-
 case errors.Is(err, tamga.ErrInvalidSignature):
-	// The key it names IS in the set and rejects these bytes. Refuse it.
-	log.Print("tampered file")
+	// No key in this build's set vouches for these bytes. Refuse the file;
+	// the error names the kids the set holds, for a support log.
+	log.Print(err)
 }
 ```
 
+Signed validation replies are stricter still: they are live, always signed by the account's
+active key, and verified only against the key their `keyid` names, which must be live: a
+fetched key counts only when its `status` is exactly `"active"` and it has no `retired` value (a
+missing, unknown or differently cased status is not live), and a pinned key counts unless you
+mark it retired. Every key in the set keeps verifying old files and proofs; only a live key
+vouches for a fresh verdict.
+
 `VerifyWithKeySetOptions` takes the same `VerifyOption`s as `VerifyWithOptions`.
-`(*MachineFile).VerifyWithKeySet` takes the same set alongside the scheme, license key and
-fingerprint.
+`(*MachineFile).VerifyWithKeySet` takes the same set alongside the license key and fingerprint.
 
 `GET /signing-keys` authorizes on `account.read`, which a license-key credential does not hold,
 so an embedded client gets `403` there unconditionally — and must not work around that by
 fetching through someone else's connection. `ListSigningKeys` / `GetSigningKeySet` exist for
 vendor backends and tooling that control their own connection. Keys you hold are indexed
 by `tamga.KeyID(publicKeyB64)`, the `kid` a file signed with that key will name — note it hashes
-the **base64 string**, never the 32 decoded bytes. `NewSigningKeySetFromPublicKeys` is strict on
-purpose: a mistyped key fails at startup rather than reporting every genuine file in the field
-as signed by an unknown key.
+the **decoded SPKI DER** (SHA-384, first 8 bytes, lower-case hex), not the base64 text. `NewSigningKeySetFromPublicKeys` is strict on
+purpose: a mistyped key fails at startup rather than rejecting every genuine file in the field.
 
 Both existing entry points are untouched: `Verify` keeps its exact signature and remains the
 right call when you hold one key and know it.
@@ -742,10 +792,10 @@ right call when you hold one key and know it.
 ### Offline proofs
 
 A lighter alternative to a full machine checkout. `GenerateOfflineProofResult` returns the
-legacy `proof` and, from a current server, a `ProofV2` (`"v2.<payload>.<signature>"`, Ed25519).
-A v2 proof is signed with the same key set as license files and binds an issue time, the license
-(id, policy, product, suspended state), the machine and your dataset.
-`VerifyOfflineProofV2` verifies the signature **before** it decodes anything, then checks the
+machine and its `Proof` (`"v3.<payload>.<signature>"`, ML-DSA-87 with the context
+`tamga/offline-proof/v3`). A proof is signed with the same key set as license files and binds an issue time, the
+license (id, policy, product, suspended state), the machine and your dataset.
+`VerifyOfflineProofV3` verifies the signature **before** it decodes anything, then checks the
 account, machine and fingerprint you expect, optionally the license and product, a suspended
 license (`ErrLicenseSuspended`), a proof issued in the future (`ErrProofNotYetValid`), and its age
 against the **required** `maxAge` (`ErrProofTooOld`; pass `tamga.ProofMaxAgeUnlimited` to accept
@@ -761,12 +811,9 @@ result, err := client.GenerateOfflineProofResult(ctx, machineID, map[string]any{
 if err != nil {
 	log.Fatal(err)
 }
-if result.ProofV2 == nil {
-	log.Fatal("the server predates offline proofs v2")
-}
 
 // Later, entirely offline, against the keys compiled into your build.
-payload, err := tamga.VerifyOfflineProofV2(*result.ProofV2, keys, tamga.ProofV2Expectation{
+payload, err := tamga.VerifyOfflineProofV3(result.Proof, keys, tamga.ProofV3Expectation{
 	AccountID:   accountID,
 	MachineID:   machineID,
 	Fingerprint: fingerprint,
@@ -776,28 +823,29 @@ payload, err := tamga.VerifyOfflineProofV2(*result.ProofV2, keys, tamga.ProofV2E
 fmt.Println("proof valid:", err == nil, payload != nil)
 ```
 
-The legacy `"v1x0.<base64>"` proof and `VerifyOfflineProof` still work but are **deprecated**: a
-v1x0 proof binds only the `(account, machine, fingerprint, dataset)` tuple — no issue time, no
-license or product, no suspended state — so a proof captured once verifies forever.
+Proofs of the earlier generations (`"v1x0."` and `"v2."`) are refused as malformed; there is no
+fallback verifier.
 
 ## Security notes
 
 Every claim below is implemented at the cited location.
 
-- **Offline license files are format v2 only.** `alg` must be `base64+ed25519+v2` or
-  `aes-256-gcm+ed25519+v2`, and the signed payload must carry `meta` claims (`iat`, `exp`,
-  `jti`, `kid`). A pre-v2 file is rejected with `ErrMissingClaims`
-  (`checkout_license.go::(*LicenseFile).Verify`). **This is a behavioral break:** v1 `.lic`
-  files fail verification outright, with no fallback path. Re-issue them via `CheckOutLicense`.
-- **Machine files are format v2 only too, on the same terms.** `alg` must end in `+v2`
-  (`checkout_machine.go::parseMachineFileAlg`) — the check is an equality test on the last
-  `+`-delimited segment, not a substring search, so `+v3` and `+v2junk` are refused as well —
-  and the payload's `meta` claims are surfaced on `MachinePayload.Claims`. The signed `exp` is
-  enforced with the same `clockSkewToleranceSeconds` and the same `*ExpiredError` as the license
-  path, and `MachineFile.Now` accepts a trusted timestamp for the same reason. `exp` is optional
-  server-side — a checkout made without a `ttl` produces a file with no `exp` that genuinely
-  never expires, so its absence is not an error. **This is a behavioral break:** a v1 `.machine`
-  file, and any file that expired while nothing was checking, now fails.
+- **ML-DSA-87 (FIPS 204, pure) is the only signature this SDK verifies**, through the standard
+  library's `crypto/mldsa` (`internal/crypto/mldsa.go`). A public key must be the 2614-byte SPKI
+  DER with the fixed ML-DSA-87 prefix, a signature exactly 4627 bytes, and every verification
+  passes the format's context string (table above) to `mldsa.Verify`, which encodes it as FIPS 204
+  specifies; an empty or different context fails. The context comes from the function called,
+  never from the certificate's `BEGIN` label, which is outside the signed bytes.
+- **`alg` is matched exactly, before any crypto.** A license file's `alg` is `base64+ml-dsa-87`
+  or `aes-256-gcm+ml-dsa-87`, and the same two values for a machine file
+  (`checkout_license.go::validateLicenseFileAlg`, `checkout_machine.go::parseMachineFileAlg`). Any
+  other string — a file from an older server, a `+v2` suffix, a different case — is
+  `ErrUnsupportedAlgorithm`, never a fallback. The signed payload must also carry `meta`
+  claims (`iat`, `exp`, `jti`, `kid`); without them the file is `ErrMissingClaims`.
+- **A machine file's `exp` is enforced like a license file's.** The signed `exp` uses the same
+  `clockSkewToleranceSeconds` and the same `*ExpiredError`, and `MachineFile.Now` accepts a trusted
+  timestamp. `exp` is optional server-side — a checkout made without a `ttl` produces a file with
+  no `exp` that genuinely never expires, so its absence is not an error.
 - **An encrypted machine file's `enc` is `"<nonce_b64>.<ciphertext_b64>"`** — two separately
   base64-encoded halves, decoded independently (`checkout_machine.go::splitEncryptedEnc`), with
   the GCM tag already appended to the ciphertext half. It is *not* a single base64 blob of
@@ -824,17 +872,9 @@ Every claim below is implemented at the cited location.
 - **Verification is fail-closed and ordered.** The signature is checked before `enc` is
   base64-decoded, decrypted, or parsed as JSON, so attacker-controlled bytes never reach a
   decoder first (`checkout_license.go::(*LicenseFile).Verify`).
-- **Machine-file algorithm selection is driven by the license's `Scheme` parameter, never by the
-  file's self-declared `alg`** (`checkout_machine.go::verifyMachineFileSignature`). `alg`'s
-  suffix is only cross-checked as defence in depth (`checkout_machine.go::schemeAlgSuffix`),
-  because `RSA_2048_PKCS1_SIGN` and `RSA_2048_JWT_RS256` share a suffix server-side and cannot be
-  told apart from file content. `RSA_2048_JWT_RS256` is rejected up front with
-  `ErrSchemeNotSupported`.
-- **Offline-proof payloads are serialized byte-exactly.** Keys are sorted alphabetically at every
-  nesting level via `map[string]any` (`proof.go::buildOfflineProofPayloadJSON`), and
-  `proof.go::serdeCompatMarshal` disables Go's HTML escaping and reverses its unconditional
-  U+2028/U+2029 escaping, so a dataset value containing `<`, `>`, `&`, or a Unicode line
-  separator still hashes to the same bytes the server signed.
+- **Offline-proof signatures cover the payload segment's ASCII bytes**, so the signature is
+  verified before the payload is base64-decoded or parsed (`proof_v3.go::VerifyOfflineProofV3`),
+  and the proof must be `v3.<payload>.<signature>` with a 4627-byte signature in unpadded base64url.
 - **HTTP 429 is handled client-side.** `client.go::(*Client).do` retries a throttled request
   transparently: `parseRetryAfter` reads `Retry-After` as delta-seconds, `retryDelay` caps it at
   60s and otherwise uses jittered exponential backoff, and `isRetryable` scopes auto-retry to
@@ -860,18 +900,23 @@ Every claim below is implemented at the cited location.
   1 MiB for error bodies; `http_hardening.go`), and API calls refuse a redirect to another host
   or from https to http — net/http would otherwise forward `Tamga-OTP`, and `Authorization` on
   an https-to-http hop. Your own `CheckRedirect`, if any, still runs first.
-- **Signed validation replies** (`WithResponseSigning`, `response_signing.go`) are verified in a
-  fixed order — the `Signature-Input` form, nonce, content digest, the signature base, signature,
-  then `|created − ts| ≤ 60 s` — against the 11 golden vectors in `testdata/hardening-vectors/`.
-  A request that sent a body (validate-key, validate) must be answered in the 5-component form
-  and the signature also covers the digest of the request body this client sent — recomputed
-  locally from the exact bytes, never read from the reply — so a relay cannot strip `scope`
-  members and forward the server's signed VALID of the unscoped call; a body-less request
-  (quick-validate) takes the 4-component form, and the wrong form in either direction is rejected.
-  The local clock is not used; a reply that fails is never returned. The client asks for
-  `Accept-Encoding: identity` on these calls (the digest is over the bytes as received) and refuses
-  a signed reply that carries a content-coding. Error replies are matched by their `code`, never by
-  status: `LICENSE_SUSPENDED`/`LICENSE_EXPIRED` map at 401 and 422, `BODY_INVALID` is 422
+- **Signed validation replies** (`WithResponseSigning`, `response_signing.go`) travel in the body:
+  a signed 2xx reply is exactly `{"meta":{"signed":{"body","content_digest","signature_input",
+  "signature"}}}`, parsed strictly (an unknown or duplicate member, or data after the object, is
+  `RESPONSE_SIGNATURE_INVALID`, and a body that tries to be an envelope is never passed through as
+  unsigned). It is verified in a fixed order — the envelope, the `signature_input` form (full-match
+  patterns, `alg="ml-dsa-87"`), the nonce, the `sha-512` digest of the decoded inner body, the
+  4627-byte signature with the validation-response context against **only** the key named by
+  `keyid`, then `|created − ts| ≤ 60 s` — against the 11 golden vectors in
+  `testdata/ml-dsa-vectors/`. A request that sent a body (validate-key, validate) must be answered
+  in the 5-component form and the signature also covers the digest of the request body this client
+  sent — recomputed locally from the exact bytes, never read from the reply — so a relay cannot
+  strip `scope` members and forward the server's signed VALID of the unscoped call; a body-less
+  request (quick-validate) takes the 4-component form, and the wrong form in either direction is
+  rejected. The local clock is not used; a reply that fails is never returned, and what the caller
+  gets is the verified inner body. Because the digest is over the inner body, a content-coding on
+  the HTTP response does not matter. Error replies are matched by their `code`, never by status:
+  `LICENSE_SUSPENDED`/`LICENSE_EXPIRED` map at 401 and 422, `BODY_INVALID` is 422
   (`ErrBodyInvalid`), and `SIGNING_KEY_MISSING` (`ErrSigningKeyMissing`) surfaces as an error even
   when `require` is false.
 
@@ -1022,10 +1067,6 @@ Every claim below is implemented at the cited location.
   and caches codes in memory for 60s. That page is also the ceiling — the route cannot be
   paginated, so a `false` result is authoritative only for licenses holding at most 100
   effective entitlements. Do not gate features on it above that.
-- **Offline-proof datasets should stick to integers, strings, and typical floats.**
-  `serdeCompatMarshal` closes the escaping gaps between Go and the server's JSON encoder, but
-  not float formatting at extreme magnitudes (e.g. `1e20`), where the two can pick different
-  decimal-vs-scientific cutoffs — see `proof.go::GenerateOfflineProof`.
 - **`CheckUpgrade`'s "no update" answer is deliberately ambiguous.** `GET
   /releases/actions/upgrade` takes four **required** query parameters — `product` (a UUID, not a
   code), `platform`, `filetype` (one word, not a filename) and `version` — plus optional

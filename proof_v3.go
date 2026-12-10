@@ -9,13 +9,20 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
 )
 
-// ProofV2Prefix prefixes an offline proof v2: "v2.<payload>.<signature>".
-const ProofV2Prefix = "v2."
+// ProofV3Prefix prefixes an offline proof v3: "v3.<payload>.<signature>". Proofs
+// with any other prefix (the retired "v1x0." and "v2." proofs) are refused; they do not verify against the ML-DSA-87 key set.
+const ProofV3Prefix = "v3."
+
+// proofSignatureSize is the exact length of the decoded signature segment: an
+// ML-DSA-87 signature.
+const proofSignatureSize = internalcrypto.MLDSA87SignatureSize
 
 // ProofMaxAgeUnlimited is the explicit "accept a proof of any age" value for
-// VerifyOfflineProofV2's maxAge. It exists so that skipping the age check is
+// VerifyOfflineProofV3's maxAge. It exists so that skipping the age check is
 // a visible decision at the call site rather than a forgotten zero.
 const ProofMaxAgeUnlimited time.Duration = -1
 
@@ -24,36 +31,26 @@ var base64URLNoPad = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 // OfflineProofResult is what GenerateOfflineProofResult returns.
 type OfflineProofResult struct {
 	Machine *Machine
-	// ProofV2 is the Ed25519 proof ("v2.<payload>.<sig>"); nil when the server
-	// predates it. Prefer it: it is time- and licence-bound, and verifies
-	// against the same key set as license files.
-	ProofV2 *string
-	// Proof is the legacy "v1x0." RSA proof. Deprecated in favour of ProofV2.
+	// Proof is the offline proof ("v3.<payload>.<signature>"): time- and
+	// licence-bound, and verified with VerifyOfflineProofV3 against the same
+	// key set as license files.
 	Proof string
 }
 
-// GenerateOfflineProofResult is GenerateOfflineProof returning both proofs.
-// The requirements and caveats on GenerateOfflineProof apply unchanged.
+// GenerateOfflineProofResult is GenerateOfflineProof returning the proof
+// together with the machine as one result. The requirements and caveats on
+// GenerateOfflineProof apply unchanged.
 func (c *Client) GenerateOfflineProofResult(ctx context.Context, machineID string, dataset map[string]any) (*OfflineProofResult, error) {
-	if dataset == nil {
-		dataset = map[string]any{}
-	}
-	body := map[string]any{"meta": map[string]any{"dataset": dataset}}
-	path := fmt.Sprintf("/machines/%s/actions/generate-offline-proof", escapePathSegment(machineID))
-	type proofMeta struct {
-		ProofV2 *string `json:"proof_v2"`
-		Proof   string  `json:"proof"`
-	}
-	machine, meta, err := decodeJSONAPIWithMeta[Machine, proofMeta](ctx, c, "POST", path, body)
+	machine, proof, err := c.GenerateOfflineProof(ctx, machineID, dataset)
 	if err != nil {
 		return nil, err
 	}
-	return &OfflineProofResult{Machine: &machine, Proof: meta.Proof, ProofV2: meta.ProofV2}, nil
+	return &OfflineProofResult{Machine: machine, Proof: proof}, nil
 }
 
-// ProofV2Expectation is what the caller knows the proof must be about. The
+// ProofV3Expectation is what the caller knows the proof must be about. The
 // account, machine and fingerprint are required; the rest are optional.
-type ProofV2Expectation struct {
+type ProofV3Expectation struct {
 	// Dataset, when non-nil, must deep-equal the proof's dataset. Put a fresh
 	// verifier nonce in it when generating the proof, and compare it here:
 	// that is what stops a proof being replayed.
@@ -66,8 +63,8 @@ type ProofV2Expectation struct {
 	ProductID string
 }
 
-// ProofV2Payload is the verified payload of an offline proof v2.
-type ProofV2Payload struct {
+// ProofV3Payload is the verified payload of an offline proof v3.
+type ProofV3Payload struct {
 	Dataset map[string]any
 	Account struct {
 		ID string `json:"id"`
@@ -90,66 +87,69 @@ type ProofV2Payload struct {
 	V     int
 }
 
-// VerifyOfflineProofV2 verifies an offline proof v2 against a key set,
+// VerifyOfflineProofV3 verifies an offline proof v3 against a key set,
 // entirely offline. Steps, in order: format; signature over the ASCII bytes of
-// the payload segment, BEFORE anything is decoded; parse; v == 2; account,
+// the payload segment, BEFORE anything is decoded; parse; v == 3; account,
 // machine and fingerprint equal the expectation; optional license and
 // product; a suspended license (wrapping ErrLicenseSuspended); an iat more
 // than 60 s in the future (ErrProofNotYetValid); an age beyond maxAge
 // (ErrProofTooOld); optional dataset deep-equality.
 //
 // maxAge is required: pass a positive duration, or ProofMaxAgeUnlimited to
-// accept any age on purpose. Use WithClock for a trusted time source.
+// accept any age on purpose; any other negative duration is an error. Use WithClock for a trusted time source.
 //
-// keys must be the Ed25519 keys compiled into your build — see
+// keys must be the ML-DSA-87 keys compiled into your build — see
 // GetSigningKeySet for why a set fetched at runtime is not a trust anchor.
-func VerifyOfflineProofV2(proof string, keys *SigningKeySet, expect ProofV2Expectation, maxAge time.Duration, opts ...VerifyOption) (*ProofV2Payload, error) {
+func VerifyOfflineProofV3(proof string, keys *SigningKeySet, expect ProofV3Expectation, maxAge time.Duration, opts ...VerifyOption) (*ProofV3Payload, error) {
 	cfg := newVerifyConfig(opts)
 	if maxAge == 0 {
-		return nil, fmt.Errorf("tamga: VerifyOfflineProofV2: maxAge is required; pass a duration or ProofMaxAgeUnlimited")
+		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: maxAge is required; pass a duration or ProofMaxAgeUnlimited")
+	}
+	if maxAge < 0 && maxAge != ProofMaxAgeUnlimited {
+		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: maxAge %v is negative; only ProofMaxAgeUnlimited disables the age check", maxAge)
 	}
 	if expect.AccountID == "" || expect.MachineID == "" || expect.Fingerprint == "" {
-		return nil, fmt.Errorf("tamga: VerifyOfflineProofV2: the expectation must name the account, machine and fingerprint")
+		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: the expectation must name the account, machine and fingerprint")
 	}
 	if keys.Len() == 0 {
-		return nil, fmt.Errorf("%w: no Ed25519 signing keys were supplied", ErrNoUsableSigningKey)
+		return nil, fmt.Errorf("%w: no ML-DSA-87 signing keys were supplied", ErrNoUsableSigningKey)
 	}
 
-	payloadB64, sigB64, err := splitProofV2(proof)
+	payloadB64, sigB64, err := splitProofV3(proof)
 	if err != nil {
 		return nil, err
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(sigB64)
-	if err != nil || len(sig) != 64 {
-		return nil, fmt.Errorf("tamga: malformed proof: the signature is not 64 base64url bytes")
+	if err != nil || len(sig) != proofSignatureSize {
+		return nil, fmt.Errorf("tamga: malformed proof: the signature is not %d base64url bytes", proofSignatureSize)
 	}
 	// The kid inside the payload is unverified until the signature passes, so
 	// it is never used to pick a key here: every key in the set is tried.
-	if !keys.verifyEd25519("", []byte(payloadB64), sig) {
-		return nil, ErrInvalidSignature
+	if !keys.verifyAny(internalcrypto.ContextOfflineProof, "", []byte(payloadB64), sig) {
+		return nil, noKeyVerified(keys)
 	}
 
 	raw, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
 		return nil, fmt.Errorf("tamga: malformed proof: the payload is not base64url: %w", err)
 	}
-	return checkProofV2Payload(raw, expect, maxAge, cfg.now(func() int64 { return time.Now().Unix() }))
+	return checkProofV3Payload(raw, expect, maxAge, cfg.now(func() int64 { return time.Now().Unix() }))
 }
 
-func splitProofV2(proof string) (payloadB64, sigB64 string, err error) {
-	rest, ok := strings.CutPrefix(proof, ProofV2Prefix)
+func splitProofV3(proof string) (payloadB64, sigB64 string, err error) {
+	rest, ok := strings.CutPrefix(proof, ProofV3Prefix)
 	if !ok {
-		return "", "", fmt.Errorf("tamga: malformed proof: missing %q prefix", ProofV2Prefix)
+		return "", "", fmt.Errorf("tamga: malformed proof: missing %q prefix", ProofV3Prefix)
 	}
 	parts := strings.Split(rest, ".")
 	if len(parts) != 2 || !base64URLNoPad.MatchString(parts[0]) || !base64URLNoPad.MatchString(parts[1]) {
-		return "", "", fmt.Errorf("tamga: malformed proof: want v2.<payload>.<signature> in unpadded base64url")
+		return "", "", fmt.Errorf("tamga: malformed proof: want v3.<payload>.<signature> in unpadded base64url")
 	}
 	return parts[0], parts[1], nil
 }
 
-// checkProofV2Payload runs steps 3-10 on a payload whose signature passed.
-func checkProofV2Payload(raw []byte, expect ProofV2Expectation, maxAge time.Duration, now int64) (*ProofV2Payload, error) {
+// checkProofV3Payload runs steps 3-10 on a payload whose signature passed.
+func checkProofV3Payload(raw []byte, expect ProofV3Expectation, maxAge time.Duration, now int64) (*ProofV3Payload, error) {
 	var wire struct {
 		Dataset map[string]any `json:"dataset"`
 		Machine struct {
@@ -174,14 +174,14 @@ func checkProofV2Payload(raw []byte, expect ProofV2Expectation, maxAge time.Dura
 	if err := json.Unmarshal(raw, &wire); err != nil {
 		return nil, fmt.Errorf("%w: the proof payload is not valid JSON: %v", ErrInvalidPayload, err)
 	}
-	out := &ProofV2Payload{Raw: append(json.RawMessage(nil), raw...), Dataset: wire.Dataset, KeyID: wire.KeyID, IAt: wire.IAt, V: wire.V}
+	out := &ProofV3Payload{Raw: append(json.RawMessage(nil), raw...), Dataset: wire.Dataset, KeyID: wire.KeyID, IAt: wire.IAt, V: wire.V}
 	out.Account.ID = wire.Account.ID
 	out.Machine.ID, out.Machine.Fingerprint = wire.Machine.ID, wire.Machine.Fingerprint
 	out.License.Expiry, out.License.ID, out.License.PolicyID = wire.License.Expiry, wire.License.ID, wire.License.PolicyID
 	out.License.ProductID, out.License.Status, out.License.Suspended = wire.License.ProductID, wire.License.Status, wire.License.Suspended
 
-	if out.V != 2 {
-		return nil, fmt.Errorf("%w: proof version %d, want 2", ErrInvalidPayload, out.V)
+	if out.V != 3 {
+		return nil, fmt.Errorf("%w: proof version %d, want 3", ErrInvalidPayload, out.V)
 	}
 	if !constantTimeEqual(out.Account.ID, expect.AccountID) {
 		return nil, fmt.Errorf("%w: another account", ErrProofMismatch)
@@ -214,19 +214,28 @@ func checkProofV2Payload(raw []byte, expect ProofV2Expectation, maxAge time.Dura
 }
 
 // datasetsEqual compares two datasets as JSON values, so an int the caller
-// built and the float64 the proof decoded to still compare equal.
+// built and the float64 the proof decoded to still compare equal. A side that
+// cannot be normalized never compares equal.
 func datasetsEqual(want, got map[string]any) bool {
-	return reflect.DeepEqual(normalizeJSON(want), normalizeJSON(got))
+	w, ok := normalizeJSON(want)
+	if !ok {
+		return false
+	}
+	g, ok := normalizeJSON(got)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(w, g)
 }
 
-func normalizeJSON(v any) any {
+func normalizeJSON(v any) (any, bool) {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var out any
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil
+		return nil, false
 	}
-	return out
+	return out, true
 }

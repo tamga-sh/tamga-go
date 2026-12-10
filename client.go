@@ -171,7 +171,7 @@ func New(accountID string, opts ...Option) (*Client, error) {
 		return nil, fmt.Errorf("tamga: an auth transport is required — pass WithLicenseKey or WithAuth")
 	}
 	if c.signing != nil && c.signing.keys.Len() == 0 {
-		return nil, fmt.Errorf("tamga: WithResponseSigning needs a non-empty Ed25519 key set")
+		return nil, fmt.Errorf("tamga: WithResponseSigning needs a non-empty ML-DSA-87 key set")
 	}
 	return c, nil
 }

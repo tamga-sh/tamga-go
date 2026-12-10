@@ -8,7 +8,7 @@
 //	go run ./examples/machine_lifecycle \
 //	  -account acct-123 -key lic-abc123 -license lic-id \
 //	  -fingerprint this-machine-fingerprint -product <product-id> \
-//	  -signing-key <base64 Ed25519 public key compiled into your build>
+//	  -signing-key <base64 SPKI DER ML-DSA-87 public key compiled into your build>
 package main
 
 import (
@@ -28,13 +28,13 @@ func main() {
 		key         = flag.String("key", "", "license key (required)")
 		licenseID   = flag.String("license", "", "license ID to activate a machine against (required)")
 		fingerprint = flag.String("fingerprint", "", "this machine's fingerprint (required)")
-		signingKey  = flag.String("signing-key", "", "base64 Ed25519 account public key, for verifying the offline proof (required)")
+		signingKey  = flag.String("signing-key", "", "base64 SPKI DER ML-DSA-87 account public key, for verifying the offline proof (required)")
 		productID   = flag.String("product", "", "product ID this client serves (required)")
 		heartbeat   = flag.Bool("heartbeat", false, "run a background HeartbeatScheduler for a few ticks before exiting")
 	)
 	flag.Parse()
 	if *accountID == "" || *key == "" || *licenseID == "" || *fingerprint == "" || *productID == "" || *signingKey == "" {
-		log.Fatal("usage: machine_lifecycle -account <account-id> -key <license-key> -license <license-id> -fingerprint <fp> -product <product-id> -signing-key <base64-ed25519-pubkey> [-heartbeat]")
+		log.Fatal("usage: machine_lifecycle -account <account-id> -key <license-key> -license <license-id> -fingerprint <fp> -product <product-id> -signing-key <base64-ml-dsa-87-pubkey> [-heartbeat]")
 	}
 	// The key set is compiled into the build, never fetched at runtime: a
 	// fetched set lets whoever controls the connection choose the keys that
@@ -117,29 +117,26 @@ func main() {
 		}
 	}
 
-	// Offline proof v2: a signed, time-bound statement that this machine is
+	// Offline proof v3: a signed, time-bound statement that this machine is
 	// valid. The dataset carries a fresh verifier nonce so a captured proof
-	// cannot be replayed, and VerifyOfflineProofV2 insists on a maximum age.
+	// cannot be replayed, and VerifyOfflineProofV3 insists on a maximum age.
 	dataset := map[string]any{"nonce": fmt.Sprintf("n-%d", time.Now().UnixNano())}
 	result, err := client.GenerateOfflineProofResult(ctx, machine.ID, dataset)
 	if err != nil {
 		log.Fatalf("GenerateOfflineProofResult: %v", err)
 	}
-	if result.ProofV2 == nil {
-		log.Fatal("the server returned no proof_v2; it predates offline proofs v2")
-	}
-	fmt.Printf("generated offline proof: %s\n", *result.ProofV2)
+	fmt.Printf("generated offline proof: %s\n", result.Proof)
 
 	// Verification works fully offline from this point on — no network
 	// access is used below.
-	if _, err := tamga.VerifyOfflineProofV2(*result.ProofV2, keys, tamga.ProofV2Expectation{
+	if _, err := tamga.VerifyOfflineProofV3(result.Proof, keys, tamga.ProofV3Expectation{
 		AccountID:   *accountID,
 		MachineID:   machine.ID,
 		Fingerprint: *fingerprint,
 		ProductID:   *productID,
 		Dataset:     dataset,
 	}, 10*time.Minute); err != nil {
-		log.Fatalf("VerifyOfflineProofV2: %v", err)
+		log.Fatalf("VerifyOfflineProofV3: %v", err)
 	}
 	fmt.Println("offline proof verified successfully")
 }

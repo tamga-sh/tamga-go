@@ -22,16 +22,16 @@ func TestMachineVerify_RequiresLicenseAndPolicyIDsAtEveryEntryPoint(t *testing.T
 			file, pub := plainMachine(t, spec)
 			keys := pairKeySet(t, pub)
 
-			_, err := file.Verify(SchemeEd25519Sign, pub, "", testFP)
+			_, err := file.Verify(pub, "", testFP)
 			requireIs(t, err, ErrInvalidPayload)
-			_, err = file.VerifyWithOptions(SchemeEd25519Sign, pub, "", testFP)
+			_, err = file.VerifyWithOptions(pub, "", testFP)
 			requireIs(t, err, ErrInvalidPayload)
-			_, err = file.VerifyWithKeySet(SchemeEd25519Sign, keys, "", testFP)
+			_, err = file.VerifyWithKeySet(keys, "", testFP)
 			requireIs(t, err, ErrInvalidPayload)
-			_, err = file.VerifyWithKeySetOptions(SchemeEd25519Sign, keys, "", testFP)
+			_, err = file.VerifyWithKeySetOptions(keys, "", testFP)
 			requireIs(t, err, ErrInvalidPayload)
 			// With no fingerprint to compare and no expectation either.
-			_, err = file.Verify(SchemeEd25519Sign, pub, "", "")
+			_, err = file.Verify(pub, "", "")
 			requireIs(t, err, ErrInvalidPayload)
 		})
 	}
@@ -49,7 +49,7 @@ func TestVerifyLicenseAndMachine_RequiresLicenseAndPolicyIDsOnTheMachine(t *test
 
 func TestMachineVerify_FullyFormedFileExposesEveryID(t *testing.T) {
 	file, pub := plainMachine(t, machSpec{withRelationships: true})
-	got, err := file.Verify(SchemeEd25519Sign, pub, "", testFP)
+	got, err := file.Verify(pub, "", testFP)
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}

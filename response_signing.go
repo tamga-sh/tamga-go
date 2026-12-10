@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,37 +14,47 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
 )
 
-// Signed validation responses: an RFC 9421 subset, Ed25519 only. The three
+// Signed validation responses: an RFC 9421 subset, ML-DSA-87 only. The three
 // validation endpoints sign their reply when the request carries
 // Tamga-Accept-Signature; this file builds that header and verifies the reply
-// once, for all three, in the response layer.
+// once, for all three, in the response layer. The signature travels in the
+// body (response_envelope.go), not in headers: a 4627-byte signature is too
+// large for a reverse proxy's default response-header buffer.
 
 const (
 	nonceBytes = 24
-	// signatureCreatedTolerance bounds |created - meta.ts|: both values are
+	// signatureCreatedTolerance bounds |created - ts|: both values are
 	// signed, so the check ties the signature to the verdict's own timestamp
 	// without trusting the local clock.
 	signatureCreatedTolerance = 60
+	// responseSigningAlgorithm is the request header's algorithm and the
+	// alg parameter the reply's signature_input must carry.
+	responseSigningAlgorithm = "ml-dsa-87"
 )
 
+// The patterns must match the WHOLE string (\A … \z) and use [0-9], not \d,
+// exactly as sdk.md §2a writes them.
 var (
 	// signatureInputNoBody is the 4-component form, expected iff the request
 	// carried no body (GET quick-validate).
 	signatureInputNoBody = regexp.MustCompile(
-		`^sig1=\("@status" "content-digest" "@method";req "@path";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$`)
+		`\Asig1=\("@status" "content-digest" "@method";req "@path";req\);created=([0-9]{1,12});keyid="([0-9a-f]{16})";alg="ml-dsa-87";nonce="([A-Za-z0-9_-]{16,64})"\z`)
 	// signatureInputWithBody is the 5-component form, expected iff the request
 	// carried a body (POST validate, POST validate-key): it also covers the
 	// request body's digest.
 	signatureInputWithBody = regexp.MustCompile(
-		`^sig1=\("@status" "content-digest" "@method";req "@path";req "content-digest";req\);created=(\d{1,12});keyid="([0-9a-f]{16})";alg="ed25519";nonce="([A-Za-z0-9_-]{16,64})"$`)
-	signaturePattern = regexp.MustCompile(`^sig1=:([A-Za-z0-9+/]+={0,2}):$`)
+		`\Asig1=\("@status" "content-digest" "@method";req "@path";req "content-digest";req\);created=([0-9]{1,12});keyid="([0-9a-f]{16})";alg="ml-dsa-87";nonce="([A-Za-z0-9_-]{16,64})"\z`)
+	signaturePattern = regexp.MustCompile(`\Asig1=:([A-Za-z0-9+/]+={0,2}):\z`)
 )
 
 // Verification steps, in the order the contract fixes. They label a failure so
 // a test (and a log line) can say which check rejected the reply.
 const (
+	stepEnvelope      = "envelope"
 	stepForm          = "form"
 	stepNonce         = "nonce"
 	stepContentDigest = "content_digest"
@@ -72,14 +82,25 @@ type responseSigning struct {
 }
 
 // WithResponseSigning makes every validation call (ValidateByKey,
-// ValidateByID, QuickValidate) request a signed reply and verify it against
-// keys. An invalid signature is always ErrResponseSignatureInvalid. A reply
-// with no signature headers passes through unverified unless require is true,
-// in which case it is ErrResponseSignatureMissing — set require, or an
-// attacker who strips the headers silences the check.
+// ValidateByID, QuickValidate) request a signed reply
+// (`Tamga-Accept-Signature: algorithm="ml-dsa-87"; nonce="…"`) and verify it
+// against keys before anything is decoded. A signed 2xx reply is the envelope
+// {"meta":{"signed":{"body","content_digest","signature_input","signature"}}};
+// the call returns what `body` decodes to, the reply the endpoint would have
+// sent unsigned, and only after it verified.
 //
-// keys must be the Ed25519 keys COMPILED INTO your build (see
-// NewSigningKeySetFromPublicKeys); New refuses an empty set.
+// An invalid signature, or an envelope with any extra or repeated member, is
+// always ErrResponseSignatureInvalid; the unverified body is never used. A
+// 2xx reply that is not an envelope passes through unverified unless require
+// is true, in which case it is ErrResponseSignatureMissing — set require once
+// your server is 0.6.0 or newer, or an attacker who strips the signature
+// silences the check.
+//
+// keys must be the ML-DSA-87 keys COMPILED INTO your build (see
+// NewSigningKeySetFromPublicKeys); New refuses an empty set. Only the key
+// whose kid equals the reply's keyid is tried: a reply naming a kid the set
+// does not hold fails, so remove a revoked key from the set to stop trusting
+// it.
 func WithResponseSigning(keys *SigningKeySet, require bool) Option {
 	return func(c *Client) { c.signing = &responseSigning{keys: keys, require: require} }
 }
@@ -106,13 +127,15 @@ func (c *Client) newNonce() string {
 }
 
 // sendValidation sends a validation request, adding the signature request
-// header when configured, and returns the verified raw body of a 2xx reply.
+// header when configured, and returns the (verified, when signing is
+// configured) raw body of a 2xx reply.
 //
 // The request body is serialised once by newRequest; the bytes read back here
 // are the ones hashed AND the ones on the wire (the transport never
-// re-encodes or compresses a request body). A non-2xx reply is mapped to an
-// *APIError; if it nevertheless carries signature headers they are verified
-// too, and a forged one is ErrResponseSignatureInvalid.
+// re-encodes or compresses a request body). Response compression is fine: the
+// signature is inside the body, and net/http hands over the decompressed
+// envelope. The server signs only 2xx replies, so a non-2xx reply is mapped
+// to an *APIError as usual.
 func (c *Client) sendValidation(ctx context.Context, method, path string, body any) ([]byte, error) {
 	req, err := c.newRequest(ctx, method, path, body)
 	if err != nil {
@@ -122,11 +145,7 @@ func (c *Client) sendValidation(ctx context.Context, method, path string, body a
 	var sentBody []byte
 	if c.signing != nil {
 		nonce = c.newNonce()
-		req.Header.Set("Tamga-Accept-Signature", fmt.Sprintf(`algorithm="ed25519"; nonce="%s"`, nonce))
-		// A signed reply carries no content-coding and its digest is over the
-		// bytes as received. Setting Accept-Encoding ourselves stops net/http
-		// from adding gzip and transparently decompressing before we hash.
-		req.Header.Set("Accept-Encoding", "identity")
+		req.Header.Set("Tamga-Accept-Signature", fmt.Sprintf(`algorithm="%s"; nonce="%s"`, responseSigningAlgorithm, nonce))
 		if sentBody, err = requestBodyBytes(req); err != nil {
 			return nil, err
 		}
@@ -136,17 +155,6 @@ func (c *Client) sendValidation(ctx context.Context, method, path string, body a
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if c.signing != nil && hasSignatureHeaders(resp) {
-			raw, readErr := readAllLimited(resp.Body, maxErrorBodyBytes)
-			_ = resp.Body.Close()
-			if readErr != nil {
-				return nil, fmt.Errorf("tamga: read response body: %w", readErr)
-			}
-			if verr := c.signing.verify(req, resp, raw, nonce, sentBody); verr != nil {
-				return nil, verr
-			}
-			resp.Body = io.NopCloser(bytes.NewReader(raw))
-		}
 		return nil, mapError(resp)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -154,12 +162,10 @@ func (c *Client) sendValidation(ctx context.Context, method, path string, body a
 	if err != nil {
 		return nil, fmt.Errorf("tamga: read response body: %w", err)
 	}
-	if c.signing != nil {
-		if err := c.signing.verify(req, resp, raw, nonce, sentBody); err != nil {
-			return nil, err
-		}
+	if c.signing == nil {
+		return raw, nil
 	}
-	return raw, nil
+	return c.signing.verify(req, resp.StatusCode, raw, nonce, sentBody)
 }
 
 // requestBodyBytes returns the exact bytes req will send, nil for no body.
@@ -173,10 +179,6 @@ func requestBodyBytes(req *http.Request) ([]byte, error) {
 	}
 	defer func() { _ = rc.Close() }()
 	return io.ReadAll(rc)
-}
-
-func hasSignatureHeaders(resp *http.Response) bool {
-	return resp.Header.Get("Signature-Input") != "" || resp.Header.Get("Signature") != "" || resp.Header.Get("Content-Digest") != ""
 }
 
 // decodeValidation is decodeJSONAPIWithMeta for the validation endpoints.
@@ -213,39 +215,55 @@ func signatureInvalid(step, reason string) error {
 }
 
 func digestHeader(data []byte) string {
-	sum := sha256.Sum256(data)
-	return "sha-256=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
+	sum := sha512.Sum512(data)
+	return "sha-512=:" + base64.StdEncoding.EncodeToString(sum[:]) + ":"
 }
 
-// verify checks a validation reply in the order the contract fixes:
+// strictStdBase64 decodes padded standard base64 and, unlike
+// base64.StdEncoding, refuses embedded line breaks.
+func strictStdBase64(s string) ([]byte, error) {
+	if strings.ContainsAny(s, "\r\n") {
+		return nil, fmt.Errorf("line break in base64")
+	}
+	return base64.StdEncoding.Strict().DecodeString(s)
+}
+
+// verify checks a 2xx validation reply in the order sdk.md §2a fixes and
+// returns the decoded inner body:
 //
-//  1. the Signature-Input form, chosen by what THIS client sent: the
+//  1. the envelope: exactly {"meta":{"signed":{four strings}}}, no other or
+//     repeated member at any level, and body decodes as padded standard
+//     base64 (a reply that is not an envelope at all is "missing", allowed
+//     only when signatures are not required);
+//  2. the signature_input form, chosen by what THIS client sent: the
 //     5-component form iff it sent a request body, the 4-component form iff it
 //     did not (so a downgrade, or a body-less request answered with the
 //     body-bound form, is rejected);
-//  2. the nonce;
-//  3. the response Content-Digest;
-//  4. the signature base, built from this client's own request data — the
+//  3. the nonce;
+//  4. content_digest over the decoded body;
+//  5. the signature base, built from this client's own request data — the
 //     method, the path cut at /v1/, and the digest recomputed from the exact
 //     bytes it sent, never anything the response says about the request;
-//  5. the signature;
-//  6. |created - ts| <= 60 s, ts being meta.ts (or the flat reply's own ts).
+//  6. the signature: 4627 bytes, ML-DSA-87 with the context string
+//     "tamga/validation-response/v1", under the key whose kid is keyid only;
+//  7. |created - ts| <= 60 s, ts being meta.ts (or the flat reply's own ts).
 //
 // The local clock is never consulted. Any failure is
 // ErrResponseSignatureInvalid and the caller discards the reply.
-func (s *responseSigning) verify(req *http.Request, resp *http.Response, body []byte, nonce string, sentBody []byte) error {
-	input := resp.Header.Get("Signature-Input")
-	signature := resp.Header.Get("Signature")
-	digest := resp.Header.Get("Content-Digest")
-	if input == "" && signature == "" && digest == "" {
-		if s.require && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			return ErrResponseSignatureMissing
+func (s *responseSigning) verify(req *http.Request, status int, raw []byte, nonce string, sentBody []byte) ([]byte, error) {
+	if !looksSigned(raw) {
+		if s.require {
+			return nil, ErrResponseSignatureMissing
 		}
-		return nil
+		return raw, nil
 	}
-
-	if coding := resp.Header.Get("Content-Encoding"); coding != "" && !strings.EqualFold(coding, "identity") {
-		return signatureInvalid(stepContentDigest, "a signed reply must carry no content-coding")
+	env, err := parseSignedEnvelope(raw)
+	if err != nil {
+		return nil, signatureInvalid(stepEnvelope, err.Error())
+	}
+	body, err := strictStdBase64(env.Body)
+	if err != nil {
+		return nil, signatureInvalid(stepEnvelope, "body is not padded standard base64")
 	}
 
 	bodyBound := len(sentBody) > 0
@@ -253,61 +271,65 @@ func (s *responseSigning) verify(req *http.Request, resp *http.Response, body []
 	if bodyBound {
 		pattern = signatureInputWithBody
 	}
-	m := pattern.FindStringSubmatch(input)
+	m := pattern.FindStringSubmatch(env.SignatureInput)
 	if m == nil {
-		return signatureInvalid(stepForm, "Signature-Input is not the form this request calls for")
+		return nil, signatureInvalid(stepForm, "signature_input is not the form this request calls for")
 	}
 	created, err := strconv.ParseInt(m[1], 10, 64)
 	if err != nil {
-		return signatureInvalid(stepForm, "created is not an integer")
+		return nil, signatureInvalid(stepForm, "created is not an integer")
 	}
 	kid, signedNonce := m[2], m[3]
 
 	if signedNonce != nonce {
-		return signatureInvalid(stepNonce, "nonce does not match this request")
+		return nil, signatureInvalid(stepNonce, "nonce does not match this request")
 	}
-	if digest != digestHeader(body) {
-		return signatureInvalid(stepContentDigest, "Content-Digest does not match the body")
+	if env.ContentDigest != digestHeader(body) {
+		return nil, signatureInvalid(stepContentDigest, "content_digest does not match the body")
 	}
 
 	path := req.URL.EscapedPath()
 	idx := strings.Index(path, "/v1/")
 	if idx < 0 {
-		return signatureInvalid(stepSignature, "the request path has no /v1/ segment")
+		return nil, signatureInvalid(stepSignature, "the request path has no /v1/ segment")
 	}
 	path = path[idx:]
 
-	sm := signaturePattern.FindStringSubmatch(signature)
+	sm := signaturePattern.FindStringSubmatch(env.Signature)
 	if sm == nil {
-		return signatureInvalid(stepSignature, "Signature is not the expected form")
+		return nil, signatureInvalid(stepSignature, "signature is not the expected form")
 	}
-	sig, err := base64.StdEncoding.DecodeString(sm[1])
-	if err != nil || len(sig) != 64 {
-		return signatureInvalid(stepSignature, "Signature is not a 64-byte Ed25519 signature")
+	sig, err := strictStdBase64(sm[1])
+	if err != nil || len(sig) != internalcrypto.MLDSA87SignatureSize {
+		return nil, signatureInvalid(stepSignature, "signature is not a 4627-byte ML-DSA-87 signature")
 	}
 
 	lines := []string{
-		fmt.Sprintf(`"@status": %d`, resp.StatusCode),
-		`"content-digest": ` + digest,
+		fmt.Sprintf(`"@status": %d`, status),
+		`"content-digest": ` + env.ContentDigest,
 		`"@method";req: ` + strings.ToUpper(req.Method),
 		`"@path";req: ` + path,
 	}
 	if bodyBound {
 		lines = append(lines, `"content-digest";req: `+digestHeader(sentBody))
 	}
-	lines = append(lines, `"@signature-params": `+strings.TrimPrefix(input, "sig1="))
-	if !s.keys.verifyEd25519(kid, []byte(strings.Join(lines, "\n")), sig) {
-		return signatureInvalid(stepSignature, "signature does not verify under any configured key")
+	lines = append(lines, `"@signature-params": `+strings.TrimPrefix(env.SignatureInput, "sig1="))
+	base := []byte(strings.Join(lines, "\n"))
+	if _, ok := s.keys.Find(kid); !ok {
+		return nil, signatureInvalid(stepSignature, "keyid "+kid+" is not in the configured key set")
+	}
+	if !s.keys.verifyKeyID(internalcrypto.ContextValidationResponse, kid, base, sig) {
+		return nil, signatureInvalid(stepSignature, "signature does not verify under the key named by keyid")
 	}
 
 	ts, err := replyTimestamp(body)
 	if err != nil {
-		return signatureInvalid(stepSkew, err.Error())
+		return nil, signatureInvalid(stepSkew, err.Error())
 	}
 	if delta := created - ts.Unix(); delta > signatureCreatedTolerance || delta < -signatureCreatedTolerance {
-		return signatureInvalid(stepSkew, "created is not within 60 s of the reply's own timestamp")
+		return nil, signatureInvalid(stepSkew, "created is not within 60 s of the reply's own timestamp")
 	}
-	return nil
+	return body, nil
 }
 
 // replyTimestamp reads the signed verdict timestamp: meta.ts of a JSON:API

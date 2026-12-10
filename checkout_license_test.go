@@ -4,33 +4,17 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
 	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
 )
-
-// testEd25519Keypair generates a fresh Ed25519 keypair for a single test —
-// deliberately not reading testdata/ed25519_test_keypair.json's *private*
-// material (that file intentionally records only the public key + seed
-// hex for provenance/documentation; tests that need to sign derive their
-// own keypair so no single hardcoded private key needs to be trusted
-// across the whole suite).
-func testEd25519Keypair(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
-	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatalf("ed25519.GenerateKey() error = %v", err)
-	}
-	return pub, priv
-}
 
 func representativeLicensePayloadJSON() string {
 	return `{"data":{"id":"lic-id","type":"licenses","attributes":{"policy_id":"01936f3e-0000-7000-8000-00000000c001","product_id":"01936f3e-0000-7000-8000-00000000d001","name":"Acme Corp","key":"lic-abc123","status":"ACTIVE","expiry":null,"suspended":false,"protected":false,"uses":0,"scheme":null,"encrypted":false,"strict":false,"floating":false,"max_machines":null,"max_uses":null,"max_users":null,"last_validated_at":null,"last_check_in_at":null,"last_check_out_at":null,"machines_count":0,"metadata":{},"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}},"meta":{"iat":1767225600,"jti":"test-jti","kid":"test-kid"}}`
@@ -41,12 +25,12 @@ func representativeLicensePayloadJSON() string {
 // bytes, never its decoded bytes. signOverDecodedBytes, when true,
 // deliberately reproduces the central bug this file guards against, for
 // the regression test below.
-func buildLicensePEM(t *testing.T, payloadJSON string, priv ed25519.PrivateKey, encryptKey *[32]byte, signOverDecodedBytes bool) string {
+func buildLicensePEM(t *testing.T, payloadJSON string, priv *mldsa.PrivateKey, encryptKey *[32]byte, signOverDecodedBytes bool) string {
 	t.Helper()
 	var enc, alg string
 	if encryptKey == nil {
 		enc = base64.StdEncoding.EncodeToString([]byte(payloadJSON))
-		alg = AlgBase64Ed25519
+		alg = AlgBase64MLDSA87
 	} else {
 		nonce := make([]byte, 12)
 		for i := range nonce {
@@ -63,7 +47,7 @@ func buildLicensePEM(t *testing.T, payloadJSON string, priv ed25519.PrivateKey, 
 		ciphertextAndTag := gcm.Seal(nil, nonce, []byte(payloadJSON), nil)
 		encBytes := append(append([]byte{}, nonce...), ciphertextAndTag...)
 		enc = base64.StdEncoding.EncodeToString(encBytes)
-		alg = AlgAES256GCMEd25519
+		alg = AlgAES256GCMMLDSA87
 	}
 
 	var sigMessage []byte
@@ -76,7 +60,7 @@ func buildLicensePEM(t *testing.T, payloadJSON string, priv ed25519.PrivateKey, 
 	} else {
 		sigMessage = []byte(enc)
 	}
-	sig := ed25519.Sign(priv, sigMessage)
+	sig := signMLDSA(priv, ctxLicenseFile, sigMessage)
 
 	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Alg: alg}
 	certJSON, err := json.Marshal(cert)
@@ -88,16 +72,12 @@ func buildLicensePEM(t *testing.T, payloadJSON string, priv ed25519.PrivateKey, 
 }
 
 func TestParseLicenseFile_WellFormedPEMFixtureEndToEnd(t *testing.T) {
-	pemBytes, err := os.ReadFile("testdata/license_file_plain.lic")
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	file, err := ParseLicenseFile(string(pemBytes))
+	file, err := ParseLicenseFile(loadSharedVectors(t).LicenceFile.Plain.Certificate)
 	if err != nil {
 		t.Fatalf("ParseLicenseFile() error = %v", err)
 	}
-	if file.Alg != AlgBase64Ed25519 {
-		t.Errorf("Alg = %q, want %q", file.Alg, AlgBase64Ed25519)
+	if file.Alg != AlgBase64MLDSA87 {
+		t.Errorf("Alg = %q, want %q", file.Alg, AlgBase64MLDSA87)
 	}
 	if file.Enc == "" || file.Sig == "" {
 		t.Errorf("Enc/Sig unexpectedly empty: %+v", file)
@@ -111,7 +91,7 @@ func TestParseLicenseFile_RejectsMalformedPEM(t *testing.T) {
 }
 
 func TestLicenseFileVerify_SucceedsAgainstKnownGoodFixture(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	pem := buildLicensePEM(t, representativeLicensePayloadJSON(), priv, nil, false)
 	file, err := ParseLicenseFile(pem)
 	if err != nil {
@@ -135,7 +115,7 @@ func TestLicenseFileVerify_SucceedsAgainstKnownGoodFixture(t *testing.T) {
 // implementation would pass a naive round-trip test while silently
 // accepting a forged/mismatched real-world file.
 func TestLicenseFileVerify_RejectsDecodedBytesSignature(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	pem := buildLicensePEM(t, representativeLicensePayloadJSON(), priv, nil, true /* sign over decoded bytes — the bug */)
 	file, err := ParseLicenseFile(pem)
 	if err != nil {
@@ -150,26 +130,25 @@ func TestLicenseFileVerify_RejectsDecodedBytesSignature(t *testing.T) {
 	}
 }
 
-// TestVerifyEd25519DirectlyProvesStringVsDecodedBytesGotcha is a narrower,
+// TestVerifyMLDSA87DirectlyProvesStringVsDecodedBytesGotcha is a narrower,
 // primitive-level version of the same regression guard, operating directly
 // on internal/crypto's wrapper rather than going through the full
 // LicenseFile.Verify pipeline.
-func TestVerifyEd25519DirectlyProvesStringVsDecodedBytesGotcha(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
-	payload := representativeLicensePayloadJSON()
-	enc := base64.StdEncoding.EncodeToString([]byte(payload))
+func TestVerifyMLDSA87DirectlyProvesStringVsDecodedBytesGotcha(t *testing.T) {
+	pub, priv := testMLDSAKeypair(t)
+	enc := base64.StdEncoding.EncodeToString([]byte(representativeLicensePayloadJSON()))
 	decodedEncBytes, err := base64.StdEncoding.DecodeString(enc)
 	if err != nil {
 		t.Fatalf("decode enc: %v", err)
 	}
 
-	wrongSig := ed25519.Sign(priv, decodedEncBytes) // signs the WRONG thing
-	if internalcrypto.VerifyEd25519(pub, []byte(enc), wrongSig) {
+	wrongSig := signMLDSA(priv, ctxLicenseFile, decodedEncBytes) // signs the WRONG thing
+	if internalcrypto.VerifyMLDSA87(pub, ctxLicenseFile, []byte(enc), wrongSig) {
 		t.Fatal("a signature over decoded bytes must not verify against the base64 string bytes")
 	}
 
-	rightSig := ed25519.Sign(priv, []byte(enc)) // signs the RIGHT thing
-	if !internalcrypto.VerifyEd25519(pub, []byte(enc), rightSig) {
+	rightSig := signMLDSA(priv, ctxLicenseFile, []byte(enc)) // signs the RIGHT thing
+	if !internalcrypto.VerifyMLDSA87(pub, ctxLicenseFile, []byte(enc), rightSig) {
 		t.Fatal("a signature over the base64 string bytes must verify")
 	}
 }
@@ -185,7 +164,7 @@ func TestLicenseFileVerify_EncryptedVariantAcrossLicenseKeyLengths(t *testing.T)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			pub, priv := testEd25519Keypair(t)
+			pub, priv := testMLDSAKeypair(t)
 			key, _ := internalcrypto.DeriveLicenseFileKey(tt.licenseKey)
 			pem := buildLicensePEM(t, representativeLicensePayloadJSON(), priv, &key, false)
 			file, err := ParseLicenseFile(pem)
@@ -203,41 +182,8 @@ func TestLicenseFileVerify_EncryptedVariantAcrossLicenseKeyLengths(t *testing.T)
 	}
 }
 
-func TestLicenseFileVerify_EncryptedFixtureFromTestdata(t *testing.T) {
-	kpBytes, err := os.ReadFile("testdata/ed25519_test_keypair.json")
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	var kp struct {
-		PublicKey string `json:"public_key"`
-	}
-	if unmarshalErr := json.Unmarshal(kpBytes, &kp); unmarshalErr != nil {
-		t.Fatalf("json.Unmarshal() error = %v", unmarshalErr)
-	}
-	pubBytes, err := base64.StdEncoding.DecodeString(kp.PublicKey)
-	if err != nil {
-		t.Fatalf("decode public key: %v", err)
-	}
-
-	pemBytes, err := os.ReadFile("testdata/license_file_encrypted.lic")
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
-	}
-	file, err := ParseLicenseFile(string(pemBytes))
-	if err != nil {
-		t.Fatalf("ParseLicenseFile() error = %v", err)
-	}
-	payload, err := file.Verify(ed25519.PublicKey(pubBytes), "lic-abc123")
-	if err != nil {
-		t.Fatalf("Verify() error = %v", err)
-	}
-	if payload.Data.Attributes.Key == nil || *payload.Data.Attributes.Key != "lic-abc123" {
-		t.Errorf("payload.Data.Attributes.Key = %v", payload.Data.Attributes.Key)
-	}
-}
-
 func TestLicenseFileVerify_RejectsTamperedSignature(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	pem := buildLicensePEM(t, representativeLicensePayloadJSON(), priv, nil, false)
 	file, err := ParseLicenseFile(pem)
 	if err != nil {
@@ -263,7 +209,7 @@ func TestLicenseFileVerify_RejectsTamperedSignature(t *testing.T) {
 }
 
 func TestLicenseFileVerify_RejectsTamperedCiphertext(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	licenseKey := "lic-abc123"
 	key, _ := internalcrypto.DeriveLicenseFileKey(licenseKey)
 
@@ -284,8 +230,8 @@ func TestLicenseFileVerify_RejectsTamperedCiphertext(t *testing.T) {
 	encBytes[len(encBytes)-1] ^= 0xff // tamper the AEAD tag
 
 	enc := base64.StdEncoding.EncodeToString(encBytes)
-	sig := ed25519.Sign(priv, []byte(enc)) // re-sign over the tampered enc so signature verification passes
-	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Alg: AlgAES256GCMEd25519}
+	sig := signMLDSA(priv, ctxLicenseFile, []byte(enc)) // re-sign over the tampered enc so signature verification passes
+	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Alg: AlgAES256GCMMLDSA87}
 	certJSON, err := json.Marshal(cert)
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
@@ -303,21 +249,30 @@ func TestLicenseFileVerify_RejectsTamperedCiphertext(t *testing.T) {
 
 // TestLicenseFileVerify_AlgGateRunsBeforeTheSignature pins D17 for both
 // license-file entry points. The key handed in does NOT match the signer,
-// so if the signature ran first every case would fail as ErrInvalidSignature
-// (single key) or ErrUnknownSigningKey (key set); the alg gate must reject
+// so if the signature ran first every case would fail as ErrInvalidSignature;
+// the alg gate must reject
 // the file before any key is consulted, and say so as ErrUnsupportedAlgorithm.
 func TestLicenseFileVerify_AlgGateRunsBeforeTheSignature(t *testing.T) {
-	_, priv := testEd25519Keypair(t)
-	unrelatedPub, _ := testEd25519Keypair(t)
+	_, priv := testMLDSAKeypair(t)
+	unrelatedPub, _ := testMLDSAKeypair(t)
 	stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
 
 	for _, alg := range []string{
-		"base64+ed25519",        // pre-v2
-		"aes-256-gcm+ed25519",   // pre-v2, encrypted
-		"base64+ed25519+v3",     // a future/unknown format
-		"base64+ed25519+v2junk", // trailing garbage
-		"xbase64+ed25519+v2",    // unknown encoding prefix
-		"",                      // absent
+		"base64+ed25519+v2",        // the retired Ed25519 format
+		"aes-256-gcm+ed25519+v2",   // ... encrypted
+		"base64+ed25519",           // the older, claim-less format
+		"base64+rsa-sha256+v2",     // retired RSA
+		"base64+rsa-pss-sha256+v2", // retired RSA-PSS
+		"base64+ecdsa-p256+v2",     // retired P-256
+		"base64+ml-dsa-87+v2",      // a "+v2" suffix is no longer part of the alg
+		"base64+ml-dsa-87+v3",      // unknown format marker
+		"base64+ml-dsa-87junk",     // trailing garbage
+		"xbase64+ml-dsa-87",        // unknown encoding prefix
+		"base64+ecdsa-p384-sha384", // the unreleased P-384 draft
+		"BASE64+ML-DSA-87",         // case is significant
+		"base64+ml-dsa-87 ",        // trailing space
+		"ml-dsa-87",                // no encoding prefix
+		"",                         // absent
 	} {
 		t.Run(alg, func(t *testing.T) {
 			file, err := ParseLicenseFile(buildLicensePEM(t, representativeLicensePayloadJSON(), priv, nil, false))
@@ -338,7 +293,7 @@ func TestLicenseFileVerify_AlgGateRunsBeforeTheSignature(t *testing.T) {
 			if !errors.Is(err, ErrUnsupportedAlgorithm) {
 				t.Errorf("VerifyWithKeySet() error = %v, want ErrUnsupportedAlgorithm", err)
 			}
-			if errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrUnknownSigningKey) {
+			if errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("VerifyWithKeySet() rejected alg %q as a key problem (%v); the gate must run before any key is tried", alg, err)
 			}
 		})
@@ -360,12 +315,9 @@ func TestLicenseFileVerify_WrongLicenseKeyIsDecryptionFailedNotForgery(t *testin
 		t.Fatalf("ParseLicenseFile() error = %v", err)
 	}
 	file.Now = atIssue()
-	pub, err := base64.StdEncoding.DecodeString(signer.resource.Attributes.PublicKey)
-	if err != nil {
-		t.Fatalf("decode public key: %v", err)
-	}
+	pub := mustParseSPKI(t, signer.resource.Attributes.PublicKey)
 
-	_, err = file.Verify(ed25519.PublicKey(pub), "the-wrong-license-key")
+	_, err = file.Verify(pub, "the-wrong-license-key")
 	if !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("Verify() error = %v, want ErrDecryptionFailed", err)
 	}
@@ -383,7 +335,7 @@ func TestLicenseFileVerify_WrongLicenseKeyIsDecryptionFailedNotForgery(t *testin
 }
 
 func TestLicenseFileVerify_MissingLicenseKeyForEncryptedFile(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	key, _ := internalcrypto.DeriveLicenseFileKey("lic-abc123")
 	pem := buildLicensePEM(t, representativeLicensePayloadJSON(), priv, &key, false)
 	file, err := ParseLicenseFile(pem)
@@ -402,11 +354,7 @@ func TestCheckOutLicense_GETVariantReturnsRawPEM(t *testing.T) {
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
 		w.Header().Set("Content-Type", "application/octet-stream")
-		fixture, err := os.ReadFile("testdata/license_file_plain.lic")
-		if err != nil {
-			t.Fatalf("ReadFile() error = %v", err)
-		}
-		_, _ = w.Write(fixture)
+		_, _ = w.Write([]byte(loadSharedVectors(t).LicenceFile.Plain.Certificate))
 	})
 	defer closeFn()
 
@@ -421,7 +369,7 @@ func TestCheckOutLicense_GETVariantReturnsRawPEM(t *testing.T) {
 	if !strings.Contains(gotQuery, "encrypt=false") || !strings.Contains(gotQuery, "ttl=3600") {
 		t.Errorf("query = %q", gotQuery)
 	}
-	if file.Alg != AlgBase64Ed25519 {
+	if file.Alg != AlgBase64MLDSA87 {
 		t.Errorf("Alg = %q", file.Alg)
 	}
 }
@@ -433,12 +381,9 @@ func TestCheckOutLicense_POSTVariantReturnsLicenseFilesResource(t *testing.T) {
 			t.Errorf("method = %s, want POST", r.Method)
 		}
 		_ = json.NewDecoder(r.Body).Decode(&gotBody)
-		pemBytes, err := os.ReadFile("testdata/license_file_plain.lic")
-		if err != nil {
-			t.Fatalf("ReadFile() error = %v", err)
-		}
+		pemBytes := loadSharedVectors(t).LicenceFile.Plain.Certificate
 		w.Header().Set("Content-Type", "application/vnd.api+json")
-		resp := fmt.Sprintf(`{"data":{"id":"cert-id","type":"license-files","attributes":{"certificate":%q,"algorithm":"base64+ed25519+v2","includes":[],"ttl":3600,"expiry":"2026-02-01T00:00:00Z","issued":"2026-01-01T00:00:00Z"}}}`, string(pemBytes))
+		resp := fmt.Sprintf(`{"data":{"id":"cert-id","type":"license-files","attributes":{"certificate":%q,"algorithm":"base64+ml-dsa-87","includes":[],"ttl":3600,"expiry":"2026-02-01T00:00:00Z","issued":"2026-01-01T00:00:00Z"}}}`, pemBytes)
 		_, _ = w.Write([]byte(resp))
 	})
 	defer closeFn()
@@ -475,16 +420,17 @@ func TestCheckOutLicense_LicenseNotEncryptedMapping(t *testing.T) {
 }
 
 // ExampleLicenseFile_Verify demonstrates parsing and verifying an offline
-// .lic file entirely offline, once the account's Ed25519 public key is
+// .lic file entirely offline, once the account's ML-DSA-87 public key is
 // embedded in the calling application. See
 // examples/checkout_license/main.go for a full runnable program that
 // downloads the file over the network first.
 func ExampleLicenseFile_Verify() {
-	pub, priv, err := ed25519.GenerateKey(nil)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		fmt.Println("error:", err)
 		return
 	}
+	pub := priv.PublicKey()
 	// A real application embeds pub (the account's public key) and
 	// receives pem from CheckOutLicense — built by hand here so this
 	// example has no network dependency.
@@ -506,10 +452,10 @@ func ExampleLicenseFile_Verify() {
 
 // buildExamplePEM builds a plain (unencrypted) .lic PEM signed by priv, for
 // ExampleLicenseFile_Verify's offline-only demonstration.
-func buildExamplePEM(priv ed25519.PrivateKey) string {
+func buildExamplePEM(priv *mldsa.PrivateKey) string {
 	enc := base64.StdEncoding.EncodeToString([]byte(representativeLicensePayloadJSON()))
-	sig := ed25519.Sign(priv, []byte(enc))
-	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Alg: AlgBase64Ed25519}
+	sig := signMLDSA(priv, ctxLicenseFile, []byte(enc))
+	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Alg: AlgBase64MLDSA87}
 	certJSON, err := json.Marshal(cert)
 	if err != nil {
 		panic(err)
