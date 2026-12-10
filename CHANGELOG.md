@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.0](https://github.com/tamga-sh/tamga-go/compare/v1.6.0...v1.7.0) (2026-12-10)
+
+
+### Features
+
+* verify signatures with ML-DSA-87 under per-format FIPS 204 contexts ([#53](https://github.com/tamga-sh/tamga-go/issues/53)) ([83ffdc3](https://github.com/tamga-sh/tamga-go/commit/83ffdc303c951432b3bb6180b642452df5670620))
+
 ## [1.6.0](https://github.com/tamga-sh/tamga-go/compare/v1.5.0...v1.6.0) (2026-12-05)
 
 
