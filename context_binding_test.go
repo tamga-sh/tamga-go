@@ -272,3 +272,12 @@ func TestContextBinding_WrongContextValidationResponsesAreRejected(t *testing.T)
 		})
 	}
 }
+
+func TestParseLicenseFile_MissingFooterIsALabelError(t *testing.T) {
+	pem := loadSharedVectors(t).LicenceFile.Plain.Certificate
+	cut := strings.TrimSpace(pem)
+	cut = cut[:strings.LastIndex(cut, "-----END")]
+	if _, err := ParseLicenseFile(cut); !errors.Is(err, ErrCertificateLabel) {
+		t.Fatalf("ParseLicenseFile() error = %v, want ErrCertificateLabel", err)
+	}
+}

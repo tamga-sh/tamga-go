@@ -316,3 +316,34 @@ func TestGenerateOfflineProofResult_ReturnsMachineAndProof(t *testing.T) {
 		t.Fatalf("result = %+v", got)
 	}
 }
+
+// TestOfflineProofV3_SignedPayloadThatIsNotJSONIsRejected: a genuine signature
+// over a payload that does not decode is still not a proof.
+func TestOfflineProofV3_SignedPayloadThatIsNotJSONIsRejected(t *testing.T) {
+	f := loadProofVectors(t)
+	keys, _ := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	priv := loadSharedVectors(t).privateKey(t)
+
+	_, notJSON := signProofV3(t, priv, `not json`)
+	_, err := VerifyOfflineProofV3(notJSON, keys, f.expectation(), ProofMaxAgeUnlimited)
+	requireIs(t, err, ErrInvalidPayload)
+
+	// Five base64url characters pass the alphabet check but cannot decode.
+	const undecodable = "AAAAA"
+	sig := signMLDSA(priv, ctxProof, []byte(undecodable))
+	proof := ProofV3Prefix + undecodable + "." + base64.RawURLEncoding.EncodeToString(sig)
+	if _, err := VerifyOfflineProofV3(proof, keys, f.expectation(), ProofMaxAgeUnlimited); err == nil || !strings.Contains(err.Error(), "not base64url") {
+		t.Fatalf("error = %v, want a base64url payload error", err)
+	}
+}
+
+func TestGenerateOfflineProofResult_PropagatesAServerError(t *testing.T) {
+	rs := newRecordingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 404, `{"errors":[{"status":"404","code":"NOT_FOUND","title":"Not Found","detail":"machine not found"}]}`)
+	})
+	c := onlineClient(t, rs, WithAuth(BearerAuth{Token: "tok"}))
+	got, err := c.GenerateOfflineProofResult(context.Background(), "mach-id", map[string]any{"nonce": "n"})
+	if !errors.Is(err, ErrNotFound) || got != nil {
+		t.Fatalf("GenerateOfflineProofResult() = %+v, %v; want nil, ErrNotFound", got, err)
+	}
+}

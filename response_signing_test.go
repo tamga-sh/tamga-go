@@ -780,3 +780,42 @@ func TestResponseSignature_OnlyAnActiveStatusIsLive(t *testing.T) {
 		}
 	})
 }
+
+// TestResponseSignature_ReplyWithoutAUsableTimestampFailsTheSkewStep: a reply
+// whose signature verifies is still refused when its body has no readable ts.
+func TestResponseSignature_ReplyWithoutAUsableTimestampFailsTheSkewStep(t *testing.T) {
+	f := loadSignatureVectors(t)
+	keys, _ := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	v := f.Cases[0]
+	for name, body := range map[string]string{
+		"not JSON":       `not json`,
+		"no ts":          `{"meta":{"valid":true}}`,
+		"ts not RFC3339": `{"meta":{"valid":true,"ts":"yesterday"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := envelopeSpec{priv: f.privateKey(t), kid: f.KID, context: ctxResponse, body: body, created: vectorCreated}
+			out, err := verifyVector(t, keys, v, spec.sign(t, v))
+			if out != nil {
+				t.Fatal("a reply with no usable ts returned a body")
+			}
+			wantStep(t, err, stepSkew)
+		})
+	}
+}
+
+// TestResponseSignature_RequestPathWithoutV1IsRejected: the signature base
+// covers the path from /v1/ on, so a request that has none cannot match.
+func TestResponseSignature_RequestPathWithoutV1IsRejected(t *testing.T) {
+	f := loadSignatureVectors(t)
+	keys, _ := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	v := f.Cases[0]
+	req := v.newRequest(t)
+	req.URL.Path = "/healthz"
+	req.URL.RawPath = ""
+	signing := &responseSigning{keys: keys, require: true}
+	out, err := signing.verify(req, v.Response.Status, []byte(v.Response.Envelope), nonceFromAccept(t, v.accept()), v.sentBody())
+	if out != nil {
+		t.Fatal("a request without /v1/ returned a body")
+	}
+	wantStep(t, err, stepSignature)
+}
