@@ -9,10 +9,12 @@ package tamga
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -199,3 +201,74 @@ func TestContextBinding_ProofIsNotAFileSignature(t *testing.T) {
 }
 
 func encodeStd(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+// wrongContextExtras reads the parts of ml_dsa_vectors.json's wrong_context set
+// that are not certificates.
+type wrongContextExtras struct {
+	OfflineProofs       map[string]string `json:"offline_proofs"`
+	ValidationResponses []signatureVector `json:"validation_responses"`
+}
+
+func loadWrongContextExtras(t *testing.T) wrongContextExtras {
+	t.Helper()
+	raw, err := os.ReadFile(mlDSAVectorDir + "/ml_dsa_vectors.json")
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	var v struct {
+		WrongContext wrongContextExtras `json:"wrong_context"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	if len(v.WrongContext.OfflineProofs) == 0 || len(v.WrongContext.ValidationResponses) == 0 {
+		t.Fatal("the vector file has no wrong_context offline_proofs / validation_responses")
+	}
+	return v.WrongContext
+}
+
+func TestContextBinding_WrongContextOfflineProofsAreRejected(t *testing.T) {
+	f := loadProofVectors(t)
+	keys, err := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := WithClock(func() int64 { return proofVectorCreated + 3600 })
+	// Sanity: the valid proof passes under these exact inputs, so a rejection
+	// below can only come from the context.
+	if _, err := VerifyOfflineProofV3(f.Cases[0].Proof, keys, f.expectation(), 24*time.Hour, clock); err != nil {
+		t.Fatalf("the valid vector proof is rejected: %v", err)
+	}
+	for name, proof := range loadWrongContextExtras(t).OfflineProofs {
+		t.Run(name, func(t *testing.T) {
+			payload, err := VerifyOfflineProofV3(proof, keys, f.expectation(), 24*time.Hour, clock)
+			requireIs(t, err, ErrInvalidSignature)
+			if payload != nil {
+				t.Fatal("a rejected proof returned a payload")
+			}
+		})
+	}
+}
+
+func TestContextBinding_WrongContextValidationResponsesAreRejected(t *testing.T) {
+	f := loadSignatureVectors(t)
+	keys, err := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range loadWrongContextExtras(t).ValidationResponses {
+		t.Run(v.Name, func(t *testing.T) {
+			if v.Outcome.Verification == "OK" || v.Outcome.FailedStep == nil || *v.Outcome.FailedStep != stepSignature {
+				t.Fatalf("vector %s does not expect a signature-step failure: %+v", v.Name, v.Outcome)
+			}
+			body, err := verifyVector(t, keys, v, v.Response.Envelope)
+			wantStep(t, err, stepSignature)
+			if body != nil {
+				t.Fatal("a rejected reply returned a body")
+			}
+			if _, _, _, err := runVector(t, f, v); !errors.Is(err, ErrResponseSignatureInvalid) {
+				t.Fatalf("end to end: error = %v, want ErrResponseSignatureInvalid", err)
+			}
+		})
+	}
+}

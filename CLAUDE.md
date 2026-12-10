@@ -418,8 +418,8 @@ before committing to it.
   — RED/GREEN/REFACTOR, write the test before the implementation).
 - **`testdata/ml-dsa-vectors/` is the wire-format authority** (`PROVENANCE.md` records where it
   came from and its sha256). It holds the shared cross-SDK vectors — `ml_dsa_vectors.json` (key,
-  kid, context strings, licence file plain/encrypted, machine file, the three `wrong_context`
-  certificates), `offline-proof-v3.json` (7 cases) and `response-signature.json` (11 cases) —
+  kid, context strings, licence file plain/encrypted, machine file, and the `wrong_context` set:
+  three certificates, `offline_proofs`, `validation_responses`), `offline-proof-v3.json` (7 cases) and `response-signature.json` (11 cases) —
   copied byte for byte, never regenerated here. They are produced outside this SDK on purpose: a
   fixture an SDK generated can only prove that SDK agrees with itself, which is how the earlier
   machine-file defects stayed green for two years.
