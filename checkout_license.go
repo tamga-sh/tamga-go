@@ -2,7 +2,7 @@ package tamga
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -74,35 +74,34 @@ type LicenseFile struct {
 	Includes []string
 }
 
-// Algorithm constants for LicenseFile.Alg — Ed25519 only for the license
-// checkout signature, independent of the license's own key Scheme (unlike
-// machine checkout in checkout_machine.go, which is scheme-driven).
+// Algorithm constants for LicenseFile.Alg (and, for the signature half, the
+// machine-file alg strings): ML-DSA-87 only (FIPS 204, pure, 4627-byte
+// signature). The only two values the server issues and the only two Verify
+// accepts.
 //
-// The +v2 suffix is load-bearing. In v1 the ttl/expiry a caller asked for
-// lived only in the JSON:API envelope around the certificate, never inside
-// the signed bytes — so a 24-hour trial file was cryptographically valid
-// forever, because the client is the attacker and any check built on the
-// envelope is bypassed by keeping (or redistributing) the raw certificate
-// string. v2 moves the claims inside the signature. Accepting a v1 file would
-// hand that back, so Verify rejects one outright.
+// Anything else — any other alg, including every "+v2" alg — was issued
+// before API 0.6.0 and is refused outright with
+// ErrUnsupportedAlgorithm: the signature scheme is pinned, never negotiated
+// from the file's own alg string. The alg is read only to learn whether enc is
+// encrypted.
 const (
-	AlgBase64Ed25519    = "base64+ed25519+v2"
-	AlgAES256GCMEd25519 = "aes-256-gcm+ed25519+v2"
+	AlgBase64MLDSA87    = "base64+ml-dsa-87"
+	AlgAES256GCMMLDSA87 = "aes-256-gcm+ml-dsa-87"
 )
 
 // validateLicenseFileAlg is the format gate every license-file verifying
 // entry point runs FIRST — before the signature is base64-decoded, before
-// any key is consulted (D17). Both entry points share it so a pre-v2 file
-// is refused the same way from each, and never as ErrInvalidSignature: a
-// v1 file's signature may well verify, and reporting it as a forgery sends
+// any key is consulted. Both entry points share it so an old-format file is
+// refused the same way from each, and never as ErrInvalidSignature: an old
+// file's signature may well be genuine, and reporting it as a forgery sends
 // support to the wrong place.
 func validateLicenseFileAlg(alg string) error {
 	switch alg {
-	case AlgBase64Ed25519, AlgAES256GCMEd25519:
+	case AlgBase64MLDSA87, AlgAES256GCMMLDSA87:
 		return nil
 	default:
-		return fmt.Errorf("%w: license file alg %q is not %q or %q (pre-v2 or unknown file)",
-			ErrUnsupportedAlgorithm, alg, AlgBase64Ed25519, AlgAES256GCMEd25519)
+		return fmt.Errorf("%w: license file alg %q is not %q or %q (issued before API 0.6.0, or unknown)",
+			ErrUnsupportedAlgorithm, alg, AlgBase64MLDSA87, AlgAES256GCMMLDSA87)
 	}
 }
 
@@ -136,7 +135,7 @@ type dataPayload[T any] struct {
 
 // LicenseFileClaims are the claims carried inside the signed bytes.
 //
-// These are the point of format v2: unlike the response envelope, they cannot
+// These are the point of the signed claims: unlike the response envelope, they cannot
 // be edited by whoever holds the file.
 type LicenseFileClaims struct {
 	ID        string `json:"jti"`
@@ -264,13 +263,12 @@ type LicensePayload struct {
 }
 
 // Verify orchestrates the full verify -> decrypt -> parse pipeline for an
-// offline .lic file, using pub (the account's Ed25519 public key) to check
+// offline .lic file, using pub (the account's ML-DSA-87 public key) to check
 // the signature. licenseKey is required only for the encrypted
-// AlgAES256GCMEd25519 variant — pass "" for a plain AlgBase64Ed25519 file.
+// AlgAES256GCMMLDSA87 variant — pass "" for a plain AlgBase64MLDSA87 file.
 //
-// Only format-v2 files are accepted. A payload with no signed meta claims
-// is a pre-v2 file and is rejected with ErrMissingClaims; there is no
-// fallback path. Once the signature passes, the signed exp claim is
+// A payload with no signed meta claims is rejected with ErrMissingClaims;
+// there is no fallback path. Once the signature passes, the signed exp claim is
 // enforced with a clockSkewToleranceSeconds allowance, returning an
 // *ExpiredError (distinct from ErrInvalidSignature so callers can tell an
 // ended trial from a forgery).
@@ -281,7 +279,11 @@ type LicensePayload struct {
 // decoding/decryption/JSON-parsing step without first passing signature
 // verification.
 //
-// ⚠️ THE CENTRAL GOTCHA OF THIS FILE: the Ed25519 signature covers f.Enc's
+// The signature is verified as pure ML-DSA-87 with the FIPS 204 context
+// string "tamga/license-file/v1", chosen by this method, never by the file: a
+// machine-file signature over the same bytes does not verify here.
+//
+// ⚠️ THE CENTRAL GOTCHA OF THIS FILE: the ML-DSA-87 signature covers f.Enc's
 // ASCII/UTF-8 bytes — the base64 STRING itself, NOT f.Enc's decoded
 // bytes. Get this backwards and every signature check silently fails
 // against real server-issued files while still passing against a
@@ -299,7 +301,7 @@ type LicensePayload struct {
 // ErrUnsupportedAlgorithm from here and from VerifyWithKeySet alike, never
 // ErrInvalidSignature. And a decryption failure after a good signature is
 // ErrDecryptionFailed — the wrong license key — not ErrInvalidSignature.
-func (f *LicenseFile) Verify(pub ed25519.PublicKey, licenseKey string) (*LicensePayload, error) {
+func (f *LicenseFile) Verify(pub *mldsa.PublicKey, licenseKey string) (*LicensePayload, error) {
 	return f.VerifyWithOptions(pub, licenseKey)
 }
 
@@ -317,7 +319,7 @@ func (f *LicenseFile) Verify(pub ed25519.PublicKey, licenseKey string) (*License
 // ahead of the clock is ErrFileNotYetValid; a payload without policy_id and
 // product_id is ErrInvalidPayload. By default a suspended or expired license
 // is also refused (WithEnforceLicenseState).
-func (f *LicenseFile) VerifyWithOptions(pub ed25519.PublicKey, licenseKey string, opts ...VerifyOption) (*LicensePayload, error) {
+func (f *LicenseFile) VerifyWithOptions(pub *mldsa.PublicKey, licenseKey string, opts ...VerifyOption) (*LicensePayload, error) {
 	cfg := newVerifyConfig(opts)
 
 	// Step 0: the format gate, before any key or signature work. See
@@ -334,7 +336,7 @@ func (f *LicenseFile) VerifyWithOptions(pub ed25519.PublicKey, licenseKey string
 	// Step 1: verify the signature over enc's base64 STRING bytes — see
 	// the gotcha documented above. Nothing past this point runs against
 	// unverified input.
-	if !internalcrypto.VerifyEd25519(pub, []byte(f.Enc), sigBytes) {
+	if !internalcrypto.VerifyMLDSA87(pub, internalcrypto.ContextLicenseFile, []byte(f.Enc), sigBytes) {
 		return nil, ErrInvalidSignature
 	}
 
@@ -345,7 +347,7 @@ func (f *LicenseFile) VerifyWithOptions(pub ed25519.PublicKey, licenseKey string
 // requirement, decode/decrypt and the payload checks. Shared by both entry
 // points so they cannot disagree about what a verified file must satisfy.
 func (f *LicenseFile) finishVerify(licenseKey string, cfg verifyConfig) (*LicensePayload, error) {
-	if cfg.requireEncrypted && f.Alg != AlgAES256GCMEd25519 {
+	if cfg.requireEncrypted && f.Alg != AlgAES256GCMMLDSA87 {
 		return nil, fmt.Errorf("tamga: the license file is not encrypted (alg %q): %w", f.Alg, ErrEncryptionRequired)
 	}
 	plaintext, err := f.decodePlaintext(licenseKey)
@@ -356,7 +358,7 @@ func (f *LicenseFile) finishVerify(licenseKey string, cfg verifyConfig) (*Licens
 }
 
 // decodePlaintext performs step 2 of the pipeline — base64-decoding enc and,
-// for the AlgAES256GCMEd25519 variant, decrypting it under the license-key-
+// for the AlgAES256GCMMLDSA87 variant, decrypting it under the license-key-
 // derived AES key.
 //
 // Extracted so the single-key and key-set entry points cannot drift into
@@ -373,9 +375,9 @@ func (f *LicenseFile) decodePlaintext(licenseKey string) ([]byte, error) {
 	}
 
 	switch f.Alg {
-	case AlgBase64Ed25519:
+	case AlgBase64MLDSA87:
 		return encBytes, nil
-	case AlgAES256GCMEd25519:
+	case AlgAES256GCMMLDSA87:
 		if licenseKey == "" {
 			return nil, ErrLicenseKeyRequired
 		}
@@ -424,7 +426,7 @@ func (f *LicenseFile) payloadFrom(plaintext []byte, licenseKey string, cfg verif
 
 	// A plain file does not bind itself to the license key the way an
 	// encrypted one does (decryption fails under another key), so compare.
-	if f.Alg == AlgBase64Ed25519 && licenseKey != "" && attrs.Key != nil && !constantTimeEqual(*attrs.Key, licenseKey) {
+	if f.Alg == AlgBase64MLDSA87 && licenseKey != "" && attrs.Key != nil && !constantTimeEqual(*attrs.Key, licenseKey) {
 		return nil, ErrLicenseKeyMismatch
 	}
 
@@ -505,11 +507,11 @@ func (f *LicenseFile) now() int64 {
 }
 
 // ErrMissingClaims is returned when a checkout file's payload has no signed
-// meta claims — i.e. it is a pre-v2 file. Returned bare by both
+// meta claims — i.e. it is not a file this SDK accepts. Returned bare by both
 // (*LicenseFile).Verify and (*MachineFile).Verify, so its message names no
 // file type: the caller knows which one it called, and naming one here made
 // the machine-file message contradict itself.
-var ErrMissingClaims = errors.New("tamga: checkout file payload is missing the signed meta claims (pre-v2 file)")
+var ErrMissingClaims = errors.New("tamga: checkout file payload is missing the signed meta claims (no claims)")
 
 // ExpiredError is returned when a checkout file's signature verified but its
 // signed exp claim has passed. Both (*LicenseFile).Verify and
@@ -537,6 +539,6 @@ func (e *ExpiredError) Error() string {
 }
 
 // ErrInvalidSignature is returned by (*LicenseFile).Verify and
-// (*MachineFile).Verify when Ed25519/RSA/ECDSA signature verification
+// (*MachineFile).Verify when ML-DSA-87 signature verification
 // fails, before any decode/decrypt of the payload is attempted.
 var ErrInvalidSignature = errors.New("tamga: invalid signature")

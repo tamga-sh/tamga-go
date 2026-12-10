@@ -1,7 +1,7 @@
 package tamga
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -80,9 +80,9 @@ func (s licSpec) json() string {
 
 func strp(s string) *string { return &s }
 
-func plainLicense(t *testing.T, spec licSpec) (*LicenseFile, ed25519.PublicKey) {
+func plainLicense(t *testing.T, spec licSpec) (*LicenseFile, *mldsa.PublicKey) {
 	t.Helper()
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	file, err := ParseLicenseFile(buildLicensePEM(t, spec.json(), priv, nil, false))
 	if err != nil {
 		t.Fatalf("ParseLicenseFile() error = %v", err)
@@ -91,9 +91,9 @@ func plainLicense(t *testing.T, spec licSpec) (*LicenseFile, ed25519.PublicKey) 
 	return file, pub
 }
 
-func encryptedLicense(t *testing.T, spec licSpec) (*LicenseFile, ed25519.PublicKey) {
+func encryptedLicense(t *testing.T, spec licSpec) (*LicenseFile, *mldsa.PublicKey) {
 	t.Helper()
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	derived, err := internalcrypto.DeriveLicenseFileKey(testLicenseKS)
 	if err != nil {
 		t.Fatalf("derive key: %v", err)
@@ -231,7 +231,7 @@ func TestLicenseVerify_RequireEncrypted(t *testing.T) {
 
 func TestLicenseVerify_RequireEncryptedRunsAfterTheSignatureCheck(t *testing.T) {
 	plain, _ := plainLicense(t, licSpec{})
-	otherPub, _ := testEd25519Keypair(t)
+	otherPub, _ := testMLDSAKeypair(t)
 	if _, err := plain.VerifyWithOptions(otherPub, "", WithRequireEncrypted()); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want ErrInvalidSignature before the encryption requirement", err)
 	}
@@ -307,8 +307,8 @@ func TestLicenseVerify_RequiredEntitlements(t *testing.T) {
 }
 
 func TestLicenseVerifyWithKeySetOptions_AppliesTheSameChecks(t *testing.T) {
-	pub, priv := testEd25519Keypair(t)
-	set, err := NewSigningKeySetFromPublicKeys(base64.StdEncoding.EncodeToString(pub))
+	pub, priv := testMLDSAKeypair(t)
+	set, err := NewSigningKeySetFromPublicKeys(spkiB64(t, pub))
 	if err != nil {
 		t.Fatalf("key set: %v", err)
 	}
@@ -394,21 +394,21 @@ func (s machSpec) json() string {
 	return string(out)
 }
 
-func plainMachine(t *testing.T, spec machSpec) (*MachineFile, ed25519.PublicKey) {
+func plainMachine(t *testing.T, spec machSpec) (*MachineFile, *mldsa.PublicKey) {
 	t.Helper()
-	pubAny, pem := buildSelfGeneratedMachinePEM(t, SchemeEd25519Sign, spec.json())
+	pub, pem := buildSelfGeneratedMachinePEM(t, spec.json())
 	file, err := ParseMachineFile(pem)
 	if err != nil {
 		t.Fatalf("ParseMachineFile() error = %v", err)
 	}
 	file.Now = func() int64 { return verifyNow }
-	return file, pubAny.(ed25519.PublicKey)
+	return file, pub
 }
 
 func TestMachineVerify_ExposesIDsAndRawPayload(t *testing.T) {
 	spec := machSpec{}
 	file, pub := plainMachine(t, spec)
-	got, err := file.Verify(SchemeEd25519Sign, pub, "", testFP)
+	got, err := file.Verify(pub, "", testFP)
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
@@ -423,20 +423,20 @@ func TestMachineVerify_ExposesIDsAndRawPayload(t *testing.T) {
 
 func TestMachineVerify_PlainFileWithAnotherFingerprintIsMismatch(t *testing.T) {
 	file, pub := plainMachine(t, machSpec{})
-	if _, err := file.Verify(SchemeEd25519Sign, pub, "", "some-other-machine"); !errors.Is(err, ErrFingerprintMismatch) {
+	if _, err := file.Verify(pub, "", "some-other-machine"); !errors.Is(err, ErrFingerprintMismatch) {
 		t.Fatalf("Verify() error = %v, want ErrFingerprintMismatch", err)
 	}
-	if _, err := file.Verify(SchemeEd25519Sign, pub, "", testFP); err != nil {
+	if _, err := file.Verify(pub, "", testFP); err != nil {
 		t.Fatalf("matching fingerprint: %v", err)
 	}
-	if _, err := file.Verify(SchemeEd25519Sign, pub, "", ""); err != nil {
+	if _, err := file.Verify(pub, "", ""); err != nil {
 		t.Fatalf("no fingerprint supplied means nothing to compare: %v", err)
 	}
 }
 
 func TestMachineVerify_IssuedInTheFutureIsNotYetValid(t *testing.T) {
 	file, pub := plainMachine(t, machSpec{iat: verifyNow + 3600})
-	if _, err := file.Verify(SchemeEd25519Sign, pub, "", testFP); !errors.Is(err, ErrFileNotYetValid) {
+	if _, err := file.Verify(pub, "", testFP); !errors.Is(err, ErrFileNotYetValid) {
 		t.Fatalf("Verify() error = %v, want ErrFileNotYetValid", err)
 	}
 }
@@ -444,7 +444,7 @@ func TestMachineVerify_IssuedInTheFutureIsNotYetValid(t *testing.T) {
 func TestMachineVerify_Options(t *testing.T) {
 	file, pub := plainMachine(t, machSpec{})
 	verify := func(opts ...VerifyOption) error {
-		_, err := file.VerifyWithOptions(SchemeEd25519Sign, pub, "", testFP, opts...)
+		_, err := file.VerifyWithOptions(pub, "", testFP, opts...)
 		return err
 	}
 	if err := verify(WithRequireEncrypted()); !errors.Is(err, ErrEncryptionRequired) {
@@ -466,9 +466,9 @@ func TestMachineVerify_Options(t *testing.T) {
 
 // ----- the pair helper -----
 
-func pairKeySet(t *testing.T, pub ed25519.PublicKey) *SigningKeySet {
+func pairKeySet(t *testing.T, pub *mldsa.PublicKey) *SigningKeySet {
 	t.Helper()
-	set, err := NewSigningKeySetFromPublicKeys(base64.StdEncoding.EncodeToString(pub))
+	set, err := NewSigningKeySetFromPublicKeys(spkiB64(t, pub))
 	if err != nil {
 		t.Fatalf("key set: %v", err)
 	}
@@ -477,10 +477,10 @@ func pairKeySet(t *testing.T, pub ed25519.PublicKey) *SigningKeySet {
 
 func signedPair(t *testing.T, lic licSpec, mach machSpec) (licPEM, machPEM string, keys *SigningKeySet) {
 	t.Helper()
-	pub, priv := testEd25519Keypair(t)
+	pub, priv := testMLDSAKeypair(t)
 	licPEM = buildLicensePEM(t, lic.json(), priv, nil, false)
 	enc := base64.StdEncoding.EncodeToString([]byte(mach.json()))
-	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, []byte(enc))), Alg: "base64+ed25519+v2"}
+	cert := certPayload{Enc: enc, Sig: base64.StdEncoding.EncodeToString(signMLDSA(priv, ctxMachineFile, []byte(enc))), Alg: AlgBase64MLDSA87}
 	certJSON, _ := json.Marshal(cert)
 	machPEM = machineFilePEMHeader + "\n" + base64.StdEncoding.EncodeToString(certJSON) + "\n" + machineFilePEMFooter
 	return licPEM, machPEM, pairKeySet(t, pub)

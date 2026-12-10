@@ -3,23 +3,18 @@ package tamga
 // checkout_key_set_test.go covers the rotation-aware verification entry
 // points.
 //
-// The machine-file half runs entirely against
-// testdata/server-machine-file-fixtures/ — certificates the tamga-api
-// server's own encoder produced, never this SDK — so the kid claim these
-// tests read is a real one, sitting in real signed bytes, at the real offset
-// in the real wire format.
-//
-// The licence-file half builds its PEMs with buildLicensePEM
-// (checkout_license_test.go), because the property under test there is which
-// KEY gets selected out of a set, and that is independent of the wire format
-// — which is already pinned separately by that file's own fixture and
-// regression tests, and end-to-end by the machine fixtures here. A
+// Both halves build their files with the test signer (buildLicensePEM,
+// buildMachinePEM), because the property under test is which KEY gets
+// selected out of a set, and that is independent of the wire format — which
+// is pinned separately by the shared ML-DSA-87 vectors
+// (license_file_vectors_test.go, machine_file_test.go) and end-to-end by the
+// server's own machine files (server_machine_fixtures_test.go). A
 // self-generated fixture is never used to establish a wire format in this
 // repo; it is used here only to mint the several distinctly-signed files
 // that a rotation scenario needs and that no fixture set contains.
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -45,22 +40,19 @@ func keyedLicensePayloadJSON(kid string, exp int64) string {
 		fmt.Sprintf(`"meta":{"iat":1767225600,"jti":"test-jti","kid":%q%s}}`, kid, expField)
 }
 
-// rotatedKey is one Ed25519 keypair plus the published resource that names
+// rotatedKey is one ML-DSA-87 keypair plus the published resource that names
 // it, so a test can talk about "the key that signed this" and "the key set
 // that does or does not hold it" in the same terms the server does.
 type rotatedKey struct {
-	resource SigningKey
+	priv     *mldsa.PrivateKey
 	kid      string
-	priv     ed25519.PrivateKey
+	resource SigningKey
 }
 
 func newRotatedKey(t *testing.T, retiredAt string) rotatedKey {
 	t.Helper()
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatalf("ed25519.GenerateKey() error = %v", err)
-	}
-	b64 := base64.StdEncoding.EncodeToString(pub)
+	pub, priv := testMLDSAKeypair(t)
+	b64 := spkiB64(t, pub)
 	kid := KeyID(b64)
 	var retired *string
 	status := "active"
@@ -74,7 +66,7 @@ func newRotatedKey(t *testing.T, retiredAt string) rotatedKey {
 			ID:   kid,
 			Type: "signing-keys",
 			Attributes: SigningKeyAttributes{
-				Algorithm: ed25519Algorithm,
+				Algorithm: mlDSA87Algorithm,
 				PublicKey: b64,
 				Status:    status,
 				Created:   "2026-01-01T00:00:00Z",
@@ -134,11 +126,8 @@ func TestLicenseFileVerifyWithKeySet_VerifiesAFileSignedBeforeTheRotation(t *tes
 	// And the single-key entry point still reports exactly the old failure
 	// against the current key, which is the behaviour being worked around
 	// rather than changed.
-	currentPub, err := base64.StdEncoding.DecodeString(newKey.resource.Attributes.PublicKey)
-	if err != nil {
-		t.Fatalf("decode current public key: %v", err)
-	}
-	if _, err := file.Verify(ed25519.PublicKey(currentPub), ""); !errors.Is(err, ErrInvalidSignature) {
+	currentPub := mustParseSPKI(t, newKey.resource.Attributes.PublicKey)
+	if _, err := file.Verify(currentPub, ""); !errors.Is(err, ErrInvalidSignature) {
 		t.Errorf("Verify(current key) error = %v, want ErrInvalidSignature — the defect being worked around", err)
 	}
 }
@@ -159,9 +148,6 @@ func TestLicenseFileVerifyWithKeySet_StaleKeySetIsNotReportedAsAForgery(t *testi
 	}
 	if errors.Is(err, ErrInvalidSignature) {
 		t.Fatal("a stale key set matched ErrInvalidSignature; that is the defect — it reports an authentic file as forged")
-	}
-	if errors.Is(err, ErrSigningKeyNotPublished) {
-		t.Error("a stale key set must not match ErrSigningKeyNotPublished, which no client action can fix")
 	}
 	var unknownErr *UnknownSigningKeyError
 	if !errors.As(err, &unknownErr) {
@@ -199,36 +185,6 @@ func TestLicenseFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery(t *testin
 	}
 }
 
-// TestLicenseFileVerifyWithKeySet_UnpublishedAccountIsItsOwnCondition pins
-// the e3b0c44298fc1c14 case. An account whose ed25519_public_key column was
-// never populated signs every file with KeyID(""), and telling a user to
-// refresh a key set that can never contain that key is the wrong advice.
-func TestLicenseFileVerifyWithKeySet_UnpublishedAccountIsItsOwnCondition(t *testing.T) {
-	held := newRotatedKey(t, "")
-	signer := newRotatedKey(t, "")
-	file := licenseFileSignedBy(t, signer, UnpublishedSigningKeyID, 0)
-	set := NewSigningKeySet([]SigningKey{held.resource})
-
-	_, err := file.VerifyWithKeySet(set, "")
-	if !errors.Is(err, ErrSigningKeyNotPublished) {
-		t.Fatalf("error = %v, want ErrSigningKeyNotPublished", err)
-	}
-	if errors.Is(err, ErrUnknownSigningKey) {
-		t.Error("ErrSigningKeyNotPublished must not also match ErrUnknownSigningKey: " +
-			"refreshing the key set cannot fix an account that has published no key")
-	}
-	if errors.Is(err, ErrInvalidSignature) {
-		t.Error("an unpublished-key account must not read as a forgery")
-	}
-	var unknownErr *UnknownSigningKeyError
-	if !errors.As(err, &unknownErr) || unknownErr.KeyID != UnpublishedSigningKeyID {
-		t.Errorf("errors.As KeyID = %v, want %q", err, UnpublishedSigningKeyID)
-	}
-	if !strings.Contains(unknownErr.Error(), "published no Ed25519 signing key") {
-		t.Errorf("Error() = %q, want it to name the actual condition", unknownErr.Error())
-	}
-}
-
 func TestLicenseFileVerifyWithKeySet_EmptyOrNilSetIsAConfigurationError(t *testing.T) {
 	signer := newRotatedKey(t, "")
 	file := licenseFileSignedBy(t, signer, signer.kid, 0)
@@ -236,7 +192,7 @@ func TestLicenseFileVerifyWithKeySet_EmptyOrNilSetIsAConfigurationError(t *testi
 	for name, set := range map[string]*SigningKeySet{
 		"nil":          nil,
 		"empty":        NewSigningKeySet(nil),
-		"all rows bad": NewSigningKeySet([]SigningKey{signingKeyResource("x", "ml-dsa-44", zeroKeyB64, nil)}),
+		"all rows bad": NewSigningKeySet([]SigningKey{signingKeyResource("x", "ml-dsa-44", vectorKeyB64, nil)}),
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := file.VerifyWithKeySet(set, "")
@@ -256,12 +212,9 @@ func TestLicenseFileVerifyWithKeySet_EmptyOrNilSetIsAConfigurationError(t *testi
 func TestLicenseFileVerifyWithKeySet_AgreesWithVerifyOnTheHappyPath(t *testing.T) {
 	signer := newRotatedKey(t, "")
 	file := licenseFileSignedBy(t, signer, signer.kid, 0)
-	pub, err := base64.StdEncoding.DecodeString(signer.resource.Attributes.PublicKey)
-	if err != nil {
-		t.Fatalf("decode public key: %v", err)
-	}
+	pub := mustParseSPKI(t, signer.resource.Attributes.PublicKey)
 
-	direct, err := file.Verify(ed25519.PublicKey(pub), "")
+	direct, err := file.Verify(pub, "")
 	if err != nil {
 		t.Fatalf("Verify() error = %v", err)
 	}
@@ -333,221 +286,131 @@ func TestLicenseFileVerifyWithKeySet_EncryptedFileRoundTrip(t *testing.T) {
 	}
 }
 
-// --- machine files, against real server-issued certificates --------------
+// --- machine files ---------------------------------------------------------
 
-// ed25519ServerFixtures returns the manifest entries this path can serve:
-// Ed25519-signed only, because that is the only algorithm the server ever
-// publishes or rotates.
-func ed25519ServerFixtures(t *testing.T) []serverMachineFixture {
+// machineFileSignedBy mints a plain .machine file signed with signer, with a
+// payload whose claims name claimKid.
+func machineFileSignedBy(t *testing.T, signer rotatedKey, claimKid string) *MachineFile {
 	t.Helper()
-	var out []serverMachineFixture
-	for _, fx := range loadServerMachineFixtures(t) {
-		if fx.scheme(t) == SchemeEd25519Sign {
-			out = append(out, fx)
-		}
+	spec := machSpec{}
+	payload := strings.Replace(spec.json(), `"kid":"kid-1"`, fmt.Sprintf(`"kid":%q`, claimKid), 1)
+	file, err := ParseMachineFile(buildMachinePEM(t, payload, signer.priv, machineTestOptions{}))
+	if err != nil {
+		t.Fatalf("ParseMachineFile() error = %v", err)
 	}
-	if len(out) == 0 {
-		t.Fatal("no Ed25519 machine fixtures found")
-	}
-	return out
+	file.Now = func() int64 { return verifyNow }
+	return file
 }
 
-// decoyKeySetAround wraps a fixture's real key with two unrelated ones, so
-// the "try every key" loop is actually exercised rather than passing by
-// landing on a single-element set.
-func decoyKeySetAround(t *testing.T, publicKeyB64 string) *SigningKeySet {
+// decoyKeySetAround wraps a signer's key with two unrelated ones, so the "try
+// every key" loop is actually exercised rather than passing by landing on a
+// single-element set.
+func decoyKeySetAround(t *testing.T, real rotatedKey) *SigningKeySet {
 	t.Helper()
 	before := newRotatedKey(t, "2026-01-01T00:00:00Z")
 	after := newRotatedKey(t, "")
-	real := SigningKey{
-		ID:   KeyID(publicKeyB64),
-		Type: "signing-keys",
-		Attributes: SigningKeyAttributes{
-			Algorithm: ed25519Algorithm,
-			PublicKey: publicKeyB64,
-			Status:    "active",
-			Created:   "2026-01-01T00:00:00Z",
-		},
-	}
-	return NewSigningKeySet([]SigningKey{before.resource, real, after.resource})
+	return NewSigningKeySet([]SigningKey{before.resource, real.resource, after.resource})
 }
 
-// TestMachineFileVerifyWithKeySet_ServerFixturesVerifyThroughAKeySet runs
-// the whole path against bytes the tamga-api encoder produced, with the
-// file's real key buried among decoys.
-func TestMachineFileVerifyWithKeySet_ServerFixturesVerifyThroughAKeySet(t *testing.T) {
-	for _, fx := range ed25519ServerFixtures(t) {
-		if fx.Expired {
-			continue
+func TestMachineFileVerifyWithKeySet_VerifiesThroughAKeySetWithDecoys(t *testing.T) {
+	signer := newRotatedKey(t, "")
+	file := machineFileSignedBy(t, signer, signer.kid)
+
+	verified, err := file.VerifyWithKeySet(decoyKeySetAround(t, signer), "", testFP)
+	if err != nil {
+		t.Fatalf("VerifyWithKeySet() error = %v", err)
+	}
+	if verified.Key.ID != signer.kid {
+		t.Errorf("Key.ID = %q, want %q", verified.Key.ID, signer.kid)
+	}
+	if verified.Payload.Claims.KeyID != signer.kid {
+		t.Errorf("Claims.KeyID = %q, want %q", verified.Payload.Claims.KeyID, signer.kid)
+	}
+	if verified.Payload.Data.ID != testMachineID {
+		t.Errorf("Data.ID = %q; the machine did not decode", verified.Payload.Data.ID)
+	}
+}
+
+// TestMachineFileVerifyWithKeySet_UnknownKidIsNotAForgery: a machine file
+// carries the same kid claim as a licence file, so a stale key set reads the
+// same way for both.
+func TestMachineFileVerifyWithKeySet_UnknownKidIsNotAForgery(t *testing.T) {
+	signer := newRotatedKey(t, "")
+	file := machineFileSignedBy(t, signer, signer.kid)
+	stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
+
+	_, err := file.VerifyWithKeySet(stale, "", testFP)
+	if !errors.Is(err, ErrUnknownSigningKey) {
+		t.Fatalf("error = %v, want ErrUnknownSigningKey", err)
+	}
+	if errors.Is(err, ErrInvalidSignature) {
+		t.Fatal("an authentic file read as a forgery against a stale key set")
+	}
+	var unknownErr *UnknownSigningKeyError
+	if !errors.As(err, &unknownErr) || unknownErr.KeyID != signer.kid {
+		t.Fatalf("errors.As KeyID = %v, want %q", unknownErr, signer.kid)
+	}
+}
+
+func TestMachineFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery(t *testing.T) {
+	held := newRotatedKey(t, "")
+	attacker := newRotatedKey(t, "")
+	file := machineFileSignedBy(t, attacker, held.kid)
+
+	_, err := file.VerifyWithKeySet(NewSigningKeySet([]SigningKey{held.resource}), "", testFP)
+	if !errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrUnknownSigningKey) {
+		t.Fatalf("error = %v, want ErrInvalidSignature only", err)
+	}
+}
+
+func TestMachineFileVerifyWithKeySet_EmptySetIsAConfigurationError(t *testing.T) {
+	signer := newRotatedKey(t, "")
+	file := machineFileSignedBy(t, signer, signer.kid)
+	for name, set := range map[string]*SigningKeySet{"nil": nil, "empty": NewSigningKeySet(nil)} {
+		if _, err := file.VerifyWithKeySet(set, "", testFP); !errors.Is(err, ErrNoUsableSigningKey) || errors.Is(err, ErrInvalidSignature) {
+			t.Errorf("%s: error = %v, want ErrNoUsableSigningKey only", name, err)
 		}
-		t.Run(fx.Name, func(t *testing.T) {
-			file := fx.parse(t)
-			file.Now = atIssue()
-			licenseKey, fingerprint := fx.creds()
-
-			verified, err := file.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
-			if err != nil {
-				t.Fatalf("VerifyWithKeySet() error = %v", err)
-			}
-			if verified.Key.ID != fx.KID {
-				t.Errorf("Key.ID = %q, want the fixture's kid %q", verified.Key.ID, fx.KID)
-			}
-			if verified.Payload.Claims.KeyID != fx.KID {
-				t.Errorf("Claims.KeyID = %q, want %q", verified.Payload.Claims.KeyID, fx.KID)
-			}
-			if verified.Payload.Data.ID == "" {
-				t.Error("Data.ID is empty; the machine did not decode")
-			}
-		})
-	}
-}
-
-// TestMachineFileVerifyWithKeySet_UnknownKidOnARealServerFile proves the
-// unverified-kid read works against genuine server bytes at the real offset
-// in the real format — not against a payload this SDK laid out itself.
-func TestMachineFileVerifyWithKeySet_UnknownKidOnARealServerFile(t *testing.T) {
-	for _, fx := range ed25519ServerFixtures(t) {
-		if fx.Expired {
-			continue
-		}
-		t.Run(fx.Name, func(t *testing.T) {
-			file := fx.parse(t)
-			file.Now = atIssue()
-			licenseKey, fingerprint := fx.creds()
-			// A key set that has not caught up with the account.
-			stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
-
-			_, err := file.VerifyWithKeySet(SchemeEd25519Sign, stale, licenseKey, fingerprint)
-			if !errors.Is(err, ErrUnknownSigningKey) {
-				t.Fatalf("error = %v, want ErrUnknownSigningKey", err)
-			}
-			if errors.Is(err, ErrInvalidSignature) {
-				t.Fatal("an authentic server file read as a forgery against a stale key set")
-			}
-			var unknownErr *UnknownSigningKeyError
-			if !errors.As(err, &unknownErr) {
-				t.Fatalf("errors.As(*UnknownSigningKeyError) = false")
-			}
-			if unknownErr.KeyID != fx.KID {
-				t.Errorf("KeyID = %q, want the kid inside the real signed payload, %q", unknownErr.KeyID, fx.KID)
-			}
-		})
-	}
-}
-
-// TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront pins
-// the boundary. An RSA/ECDSA machine file is signed with a key the server
-// never publishes and never rotates, yet its kid claim names the account's
-// Ed25519 key anyway (check_out_machine.rs:127). Looking that kid up would
-// find a real published key that cannot verify the signature and report an
-// authentic file as forged — the exact failure this feature exists to
-// prevent. So the refusal is up front and distinguishable.
-func TestMachineFileVerifyWithKeySet_NonEd25519SchemesAreRefusedUpFront(t *testing.T) {
-	var checked int
-	for _, fx := range loadServerMachineFixtures(t) {
-		scheme := fx.scheme(t)
-		if scheme == SchemeEd25519Sign {
-			continue
-		}
-		checked++
-		t.Run(fx.Name, func(t *testing.T) {
-			file := fx.parse(t)
-			file.Now = atIssue()
-			licenseKey, fingerprint := fx.creds()
-			set := decoyKeySetAround(t, zeroKeyB64)
-
-			_, err := file.VerifyWithKeySet(scheme, set, licenseKey, fingerprint)
-			if !errors.Is(err, ErrNoUsableSigningKey) {
-				t.Fatalf("error = %v, want ErrNoUsableSigningKey for scheme %s", err, scheme)
-			}
-			if errors.Is(err, ErrInvalidSignature) {
-				t.Error("a scheme the key set cannot serve must not read as a forgery")
-			}
-			if !strings.Contains(err.Error(), "(*MachineFile).Verify") {
-				t.Errorf("error = %q, want it to point at the entry point that can verify this file", err)
-			}
-		})
-	}
-	if checked == 0 {
-		t.Fatal("no non-Ed25519 fixtures were exercised; this test proved nothing")
-	}
-}
-
-func TestMachineFileVerifyWithKeySet_RejectsJWTRS256BeforeAnythingElse(t *testing.T) {
-	file := &MachineFile{Alg: "base64+rsa-sha256+v2", Enc: "x", Sig: "x", Now: atIssue()}
-	if _, err := file.VerifyWithKeySet(SchemeRSA2048JWTRS256, NewSigningKeySet(nil), "", ""); !errors.Is(err, ErrSchemeNotSupported) {
-		t.Errorf("error = %v, want ErrSchemeNotSupported", err)
-	}
-}
-
-func TestMachineFileVerifyWithKeySet_CrossChecksTheAlgSuffixAgainstScheme(t *testing.T) {
-	fx := ed25519ServerFixtures(t)[0]
-	file := fx.parse(t)
-	file.Now = atIssue()
-	// Claim an ECDSA scheme for a file whose alg says ed25519.
-	_, err := file.VerifyWithKeySet(SchemeECDSAP256Sign, decoyKeySetAround(t, fx.PublicKeyB64), "", "")
-	if err == nil || !strings.Contains(err.Error(), "alg suffix") {
-		t.Errorf("error = %v, want the alg-suffix cross-check to fire before key selection", err)
 	}
 }
 
 func TestMachineFileVerifyWithKeySet_EnforcesTheSignedExpClaim(t *testing.T) {
-	var checked int
-	for _, fx := range ed25519ServerFixtures(t) {
-		if !fx.Expired {
-			continue
-		}
-		checked++
-		t.Run(fx.Name, func(t *testing.T) {
-			file := fx.parse(t)
-			// Wall-clock now: the fixture's exp is already in the past.
-			licenseKey, fingerprint := fx.creds()
-			_, err := file.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
-			var expired *ExpiredError
-			if !errors.As(err, &expired) {
-				t.Fatalf("error = %v, want *ExpiredError", err)
-			}
-		})
+	signer := newRotatedKey(t, "")
+	const exp = int64(1_800_000_000)
+	payload := machSpec{iat: exp - 3600, exp: exp}.json()
+	file, err := ParseMachineFile(buildMachinePEM(t, payload, signer.priv, machineTestOptions{}))
+	if err != nil {
+		t.Fatalf("ParseMachineFile() error = %v", err)
 	}
-	if checked == 0 {
-		t.Fatal("no expired Ed25519 fixture was exercised; this test proved nothing")
+	file.Now = at(exp + clockSkewToleranceSeconds + 1)
+
+	_, err = file.VerifyWithKeySet(decoyKeySetAround(t, signer), "", testFP)
+	var expired *ExpiredError
+	if !errors.As(err, &expired) || expired.ExpiresAt != exp {
+		t.Fatalf("error = %v, want *ExpiredError", err)
 	}
 }
 
 func TestMachineFileVerifyWithKeySet_AgreesWithVerifyOnTheHappyPath(t *testing.T) {
-	for _, fx := range ed25519ServerFixtures(t) {
-		if fx.Expired {
-			continue
-		}
-		t.Run(fx.Name, func(t *testing.T) {
-			licenseKey, fingerprint := fx.creds()
-
-			a := fx.parse(t)
-			a.Now = atIssue()
-			direct, err := a.Verify(SchemeEd25519Sign, fx.publicKey(t), licenseKey, fingerprint)
-			if err != nil {
-				t.Fatalf("Verify() error = %v", err)
-			}
-
-			b := fx.parse(t)
-			b.Now = atIssue()
-			viaSet, err := b.VerifyWithKeySet(SchemeEd25519Sign, decoyKeySetAround(t, fx.PublicKeyB64), licenseKey, fingerprint)
-			if err != nil {
-				t.Fatalf("VerifyWithKeySet() error = %v", err)
-			}
-
-			wantJSON, merr := json.Marshal(direct)
-			if merr != nil {
-				t.Fatalf("marshal: %v", merr)
-			}
-			gotJSON, merr := json.Marshal(viaSet.Payload)
-			if merr != nil {
-				t.Fatalf("marshal: %v", merr)
-			}
-			if string(wantJSON) != string(gotJSON) {
-				t.Errorf("payloads differ:\n Verify:           %s\n VerifyWithKeySet: %s", wantJSON, gotJSON)
-			}
-		})
+	signer := newRotatedKey(t, "")
+	file := machineFileSignedBy(t, signer, signer.kid)
+	direct, err := file.Verify(mustParseSPKI(t, signer.resource.Attributes.PublicKey), "", testFP)
+	if err != nil {
+		t.Fatalf("Verify() error = %v", err)
+	}
+	viaSet, err := file.VerifyWithKeySet(decoyKeySetAround(t, signer), "", testFP)
+	if err != nil {
+		t.Fatalf("VerifyWithKeySet() error = %v", err)
+	}
+	wantJSON, merr := json.Marshal(direct)
+	if merr != nil {
+		t.Fatalf("marshal: %v", merr)
+	}
+	gotJSON, merr := json.Marshal(viaSet.Payload)
+	if merr != nil {
+		t.Fatalf("marshal: %v", merr)
+	}
+	if string(wantJSON) != string(gotJSON) {
+		t.Errorf("payloads differ:\n Verify:           %s\n VerifyWithKeySet: %s", wantJSON, gotJSON)
 	}
 }
 
@@ -566,8 +429,8 @@ func TestLicenseFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(
 
 	garbageFile := func(signer rotatedKey) *LicenseFile {
 		enc := "!!!not-base64!!!"
-		sig := ed25519.Sign(signer.priv, []byte(enc))
-		return &LicenseFile{Alg: AlgBase64Ed25519, Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
+		sig := signMLDSA(signer.priv, ctxLicenseFile, []byte(enc))
+		return &LicenseFile{Alg: AlgBase64MLDSA87, Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
 	}
 
 	_, err := garbageFile(held).VerifyWithKeySet(set, "")
@@ -588,23 +451,18 @@ func TestLicenseFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(
 }
 
 func TestMachineFileVerifyWithKeySet_NoByteOfEncIsDecodedBeforeAHeldKeyVerifies(t *testing.T) {
+	held := newRotatedKey(t, "")
 	enc := "!!!not-base64!!!"
-	pubAny, sig := signForScheme(t, SchemeEd25519Sign, enc)
-	pub, ok := pubAny.(ed25519.PublicKey)
-	if !ok {
-		t.Fatalf("signForScheme returned %T, want ed25519.PublicKey", pubAny)
-	}
-	pubB64 := base64.StdEncoding.EncodeToString(pub)
-	held := signingKeyResource(KeyID(pubB64), ed25519Algorithm, pubB64, nil)
-	file := &MachineFile{Alg: "base64+ed25519+v2", Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
+	sig := signMLDSA(held.priv, ctxMachineFile, []byte(enc))
+	file := &MachineFile{Alg: AlgBase64MLDSA87, Enc: enc, Sig: base64.StdEncoding.EncodeToString(sig), Now: atIssue()}
 
-	_, err := file.VerifyWithKeySet(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{held}), "", "")
+	_, err := file.VerifyWithKeySet(NewSigningKeySet([]SigningKey{held.resource}), "", "")
 	if err == nil || errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want the post-verification base64 failure, never ErrInvalidSignature", err)
 	}
 
 	stranger := newRotatedKey(t, "")
-	_, err = file.VerifyWithKeySet(SchemeEd25519Sign, NewSigningKeySet([]SigningKey{stranger.resource}), "", "")
+	_, err = file.VerifyWithKeySet(NewSigningKeySet([]SigningKey{stranger.resource}), "", "")
 	if !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want ErrInvalidSignature", err)
 	}
