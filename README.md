@@ -59,8 +59,9 @@ never a fallback. Upgrade the SDK together with the server release that moved to
   `VerifyWithKeySet` and `VerifyOfflineProofV3` return `ErrInvalidSignature` (its message lists the
   set's kids) and never decode the unverified payload. `ErrUnknownSigningKey` and
   `UnknownSigningKeyError` are removed; code that matched them should match
-  `ErrInvalidSignature`. Signed validation replies no longer verify under a key the set marks
-  retired. New: `ErrCertificateLabel`, returned when a certificate's `BEGIN`/`END` label is not
+  `ErrInvalidSignature`. Signed validation replies verify only under a live key: a fetched key
+  whose status is exactly `active` with no `retired` value, or a key you pinned with
+  `NewSigningKeySetFromPublicKeys`. New: `ErrCertificateLabel`, returned when a certificate's `BEGIN`/`END` label is not
   the kind the parser expects.
 - A policy or license `scheme` is `ML_DSA_87_SIGN` or null (null means the same). Reading one with
   any other value never fails; `tamga.ResolveScheme(scheme).Supported()` tells you whether it is
@@ -768,8 +769,11 @@ case errors.Is(err, tamga.ErrInvalidSignature):
 ```
 
 Signed validation replies are stricter still: they are live, always signed by the account's
-active key, and verified only against the key their `keyid` names, which must not be retired. A
-retired key in the set keeps verifying old files and proofs, never a fresh verdict.
+active key, and verified only against the key their `keyid` names, which must be live: a
+fetched key counts only when its `status` is exactly `"active"` and it has no `retired` value (a
+missing, unknown or differently cased status is not live), and a pinned key counts unless you
+mark it retired. Every key in the set keeps verifying old files and proofs; only a live key
+vouches for a fresh verdict.
 
 `VerifyWithKeySetOptions` takes the same `VerifyOption`s as `VerifyWithOptions`.
 `(*MachineFile).VerifyWithKeySet` takes the same set alongside the license key and fingerprint.
