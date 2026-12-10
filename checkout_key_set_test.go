@@ -132,57 +132,80 @@ func TestLicenseFileVerifyWithKeySet_VerifiesAFileSignedBeforeTheRotation(t *tes
 	}
 }
 
-// TestLicenseFileVerifyWithKeySet_StaleKeySetIsNotReportedAsAForgery pins
-// the distinction the whole feature exists for: an unknown kid and a bad
-// signature are different incidents calling for opposite responses.
-func TestLicenseFileVerifyWithKeySet_StaleKeySetIsNotReportedAsAForgery(t *testing.T) {
-	shipped := newRotatedKey(t, "")
-	unknown := newRotatedKey(t, "")
-	file := licenseFileSignedBy(t, unknown, unknown.kid, 0)
-
-	set := NewSigningKeySet([]SigningKey{shipped.resource})
-
-	_, err := file.VerifyWithKeySet(set, "")
-	if !errors.Is(err, ErrUnknownSigningKey) {
-		t.Fatalf("error = %v, want ErrUnknownSigningKey", err)
+// wantNoKeyVerified asserts the one failure verdict of a key-set check: an
+// ErrInvalidSignature naming the set's own kids and nothing read from the
+// unverified file.
+func wantNoKeyVerified(t *testing.T, err error, set *SigningKeySet, claimedKid string) {
+	t.Helper()
+	if !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("error = %v, want ErrInvalidSignature", err)
 	}
-	if errors.Is(err, ErrInvalidSignature) {
-		t.Fatal("a stale key set matched ErrInvalidSignature; that is the defect — it reports an authentic file as forged")
+	for _, kid := range set.KeyIDs() {
+		if !strings.Contains(err.Error(), kid) {
+			t.Errorf("error %q does not list the set's kid %s", err, kid)
+		}
 	}
-	var unknownErr *UnknownSigningKeyError
-	if !errors.As(err, &unknownErr) {
-		t.Fatalf("errors.As(*UnknownSigningKeyError) = false for %v", err)
-	}
-	if unknownErr.KeyID != unknown.kid {
-		t.Errorf("KeyID = %q, want the kid the file names, %q", unknownErr.KeyID, unknown.kid)
-	}
-	if len(unknownErr.Available) != 1 || unknownErr.Available[0] != shipped.kid {
-		t.Errorf("Available = %v, want the kids the set held, [%s]", unknownErr.Available, shipped.kid)
-	}
-	if !strings.Contains(unknownErr.Error(), unknown.kid) {
-		t.Errorf("Error() = %q, want the claimed kid in the message", unknownErr.Error())
+	if _, held := set.find(claimedKid); claimedKid != "" && !held && strings.Contains(err.Error(), claimedKid) {
+		t.Errorf("error %q repeats the unverified kid %s from the file", err, claimedKid)
 	}
 }
 
-// TestLicenseFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery is the
-// other half of that distinction, and the one that keeps the feature honest:
-// selecting keys by kid must not become a way to excuse a bad signature.
+// TestLicenseFileVerifyWithKeySet_UnknownKidIsAnInvalidSignature: a file
+// signed by a key the set does not hold is ErrInvalidSignature. Its claimed
+// kid sits in bytes no key vouched for, so it is never read to guess at a
+// rotation.
+func TestLicenseFileVerifyWithKeySet_UnknownKidIsAnInvalidSignature(t *testing.T) {
+	shipped := newRotatedKey(t, "")
+	unknown := newRotatedKey(t, "")
+	file := licenseFileSignedBy(t, unknown, unknown.kid, 0)
+	set := NewSigningKeySet([]SigningKey{shipped.resource})
+
+	_, err := file.VerifyWithKeySet(set, "")
+	wantNoKeyVerified(t, err, set, unknown.kid)
+}
+
+// TestLicenseFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery: claiming
+// a held kid changes nothing either — the verdict is the same.
 func TestLicenseFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery(t *testing.T) {
 	held := newRotatedKey(t, "")
 	attacker := newRotatedKey(t, "")
-
-	// Signed by a key nobody trusts, but claiming the kid of one the set
-	// does hold — the shape of a forgery dressed up as a rotation.
 	file := licenseFileSignedBy(t, attacker, held.kid, 0)
 	set := NewSigningKeySet([]SigningKey{held.resource})
 
 	_, err := file.VerifyWithKeySet(set, "")
-	if !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("error = %v, want ErrInvalidSignature: the named key is present and rejects these bytes", err)
+	wantNoKeyVerified(t, err, set, held.kid)
+}
+
+// TestLicenseFileVerifyWithKeySet_FailureNeverDecodesThePayload: when no key
+// verifies, an encrypted file is not decrypted (no ErrLicenseKeyRequired or
+// ErrDecryptionFailed) and an undecodable enc is not reported as such.
+func TestLicenseFileVerifyWithKeySet_FailureNeverDecodesThePayload(t *testing.T) {
+	held := newRotatedKey(t, "")
+	stranger := newRotatedKey(t, "")
+	set := NewSigningKeySet([]SigningKey{held.resource})
+	aesKey, err := internalcrypto.DeriveLicenseFileKey("TAMGA-TEST-LICENSE-KEY")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if errors.Is(err, ErrUnknownSigningKey) {
-		t.Error("a forgery naming a held kid must not be reported as a stale key set")
+	encrypted, err := ParseLicenseFile(buildLicensePEM(t, keyedLicensePayloadJSON(stranger.kid, 0), stranger.priv, &aesKey, false))
+	if err != nil {
+		t.Fatal(err)
 	}
+	for name, licenseKey := range map[string]string{"no licence key": "", "wrong licence key": "WRONG"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := encrypted.VerifyWithKeySet(set, licenseKey)
+			wantNoKeyVerified(t, err, set, stranger.kid)
+			if errors.Is(err, ErrLicenseKeyRequired) || errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("error = %v: the unverified payload was decoded", err)
+			}
+		})
+	}
+	t.Run("undecodable enc", func(t *testing.T) {
+		file := licenseFileSignedBy(t, stranger, stranger.kid, 0)
+		file.Enc = "!!! not base64 !!!"
+		_, err := file.VerifyWithKeySet(set, "")
+		wantNoKeyVerified(t, err, set, "")
+	})
 }
 
 func TestLicenseFileVerifyWithKeySet_EmptyOrNilSetIsAConfigurationError(t *testing.T) {
@@ -331,35 +354,48 @@ func TestMachineFileVerifyWithKeySet_VerifiesThroughAKeySetWithDecoys(t *testing
 	}
 }
 
-// TestMachineFileVerifyWithKeySet_UnknownKidIsNotAForgery: a machine file
-// carries the same kid claim as a licence file, so a stale key set reads the
-// same way for both.
-func TestMachineFileVerifyWithKeySet_UnknownKidIsNotAForgery(t *testing.T) {
+// TestMachineFileVerifyWithKeySet_UnknownKidIsAnInvalidSignature mirrors the
+// licence-file rule: one verdict, the set's kids in the message.
+func TestMachineFileVerifyWithKeySet_UnknownKidIsAnInvalidSignature(t *testing.T) {
 	signer := newRotatedKey(t, "")
 	file := machineFileSignedBy(t, signer, signer.kid)
 	stale := NewSigningKeySet([]SigningKey{newRotatedKey(t, "").resource})
 
 	_, err := file.VerifyWithKeySet(stale, "", testFP)
-	if !errors.Is(err, ErrUnknownSigningKey) {
-		t.Fatalf("error = %v, want ErrUnknownSigningKey", err)
-	}
-	if errors.Is(err, ErrInvalidSignature) {
-		t.Fatal("an authentic file read as a forgery against a stale key set")
-	}
-	var unknownErr *UnknownSigningKeyError
-	if !errors.As(err, &unknownErr) || unknownErr.KeyID != signer.kid {
-		t.Fatalf("errors.As KeyID = %v, want %q", unknownErr, signer.kid)
-	}
+	wantNoKeyVerified(t, err, stale, signer.kid)
 }
 
 func TestMachineFileVerifyWithKeySet_AKnownKidThatStillFailsIsAForgery(t *testing.T) {
 	held := newRotatedKey(t, "")
 	attacker := newRotatedKey(t, "")
 	file := machineFileSignedBy(t, attacker, held.kid)
+	set := NewSigningKeySet([]SigningKey{held.resource})
 
-	_, err := file.VerifyWithKeySet(NewSigningKeySet([]SigningKey{held.resource}), "", testFP)
-	if !errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrUnknownSigningKey) {
-		t.Fatalf("error = %v, want ErrInvalidSignature only", err)
+	_, err := file.VerifyWithKeySet(set, "", testFP)
+	wantNoKeyVerified(t, err, set, held.kid)
+}
+
+func TestMachineFileVerifyWithKeySet_FailureNeverDecryptsThePayload(t *testing.T) {
+	held := newRotatedKey(t, "")
+	stranger := newRotatedKey(t, "")
+	set := NewSigningKeySet([]SigningKey{held.resource})
+	payload := strings.Replace(machSpec{}.json(), `"kid":"kid-1"`, fmt.Sprintf(`"kid":%q`, stranger.kid), 1)
+	file, err := ParseMachineFile(buildMachinePEM(t, payload, stranger.priv, machineTestOptions{encrypt: true, licenseKey: testLicenseKS, fingerprint: testFP}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, in := range map[string][2]string{
+		"no licence key":    {"", testFP},
+		"no fingerprint":    {testLicenseKS, ""},
+		"wrong fingerprint": {testLicenseKS, "other-fp"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := file.VerifyWithKeySet(set, in[0], in[1])
+			wantNoKeyVerified(t, err, set, stranger.kid)
+			if errors.Is(err, ErrLicenseKeyRequired) || errors.Is(err, ErrFingerprintRequired) || errors.Is(err, ErrDecryptionFailed) {
+				t.Fatalf("error = %v: the unverified payload was decoded", err)
+			}
+		})
 	}
 }
 

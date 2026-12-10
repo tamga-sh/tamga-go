@@ -242,11 +242,11 @@ func stripPEM(pem, header, footer string) (string, error) {
 	trimmed := strings.TrimSpace(pem)
 	rest, ok := strings.CutPrefix(trimmed, header)
 	if !ok {
-		return "", fmt.Errorf("tamga: malformed PEM envelope: missing %q header", header)
+		return "", fmt.Errorf("%w: missing %q header", ErrCertificateLabel, header)
 	}
 	body, ok := strings.CutSuffix(rest, footer)
 	if !ok {
-		return "", fmt.Errorf("tamga: malformed PEM envelope: missing %q footer", footer)
+		return "", fmt.Errorf("%w: missing %q footer", ErrCertificateLabel, footer)
 	}
 	return strings.TrimSpace(body), nil
 }

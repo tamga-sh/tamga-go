@@ -223,7 +223,7 @@ func TestMachineFileVerify_RejectsEveryOtherAlg(t *testing.T) {
 			if _, err := file.Verify(unrelated, "", ""); !errors.Is(err, ErrUnsupportedAlgorithm) || errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("Verify() error = %v, want ErrUnsupportedAlgorithm only", err)
 			}
-			if _, err := file.VerifyWithKeySet(keys, "", ""); !errors.Is(err, ErrUnsupportedAlgorithm) || errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrUnknownSigningKey) {
+			if _, err := file.VerifyWithKeySet(keys, "", ""); !errors.Is(err, ErrUnsupportedAlgorithm) || errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("VerifyWithKeySet() error = %v, want ErrUnsupportedAlgorithm only", err)
 			}
 		})

@@ -96,7 +96,7 @@ type ProofV3Payload struct {
 // (ErrProofTooOld); optional dataset deep-equality.
 //
 // maxAge is required: pass a positive duration, or ProofMaxAgeUnlimited to
-// accept any age on purpose. Use WithClock for a trusted time source.
+// accept any age on purpose; any other negative duration is an error. Use WithClock for a trusted time source.
 //
 // keys must be the ML-DSA-87 keys compiled into your build — see
 // GetSigningKeySet for why a set fetched at runtime is not a trust anchor.
@@ -104,6 +104,9 @@ func VerifyOfflineProofV3(proof string, keys *SigningKeySet, expect ProofV3Expec
 	cfg := newVerifyConfig(opts)
 	if maxAge == 0 {
 		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: maxAge is required; pass a duration or ProofMaxAgeUnlimited")
+	}
+	if maxAge < 0 && maxAge != ProofMaxAgeUnlimited {
+		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: maxAge %v is negative; only ProofMaxAgeUnlimited disables the age check", maxAge)
 	}
 	if expect.AccountID == "" || expect.MachineID == "" || expect.Fingerprint == "" {
 		return nil, fmt.Errorf("tamga: VerifyOfflineProofV3: the expectation must name the account, machine and fingerprint")
@@ -123,7 +126,7 @@ func VerifyOfflineProofV3(proof string, keys *SigningKeySet, expect ProofV3Expec
 	// The kid inside the payload is unverified until the signature passes, so
 	// it is never used to pick a key here: every key in the set is tried.
 	if !keys.verifyAny(internalcrypto.ContextOfflineProof, "", []byte(payloadB64), sig) {
-		return nil, ErrInvalidSignature
+		return nil, noKeyVerified(keys)
 	}
 
 	raw, err := base64.RawURLEncoding.DecodeString(payloadB64)
@@ -211,19 +214,28 @@ func checkProofV3Payload(raw []byte, expect ProofV3Expectation, maxAge time.Dura
 }
 
 // datasetsEqual compares two datasets as JSON values, so an int the caller
-// built and the float64 the proof decoded to still compare equal.
+// built and the float64 the proof decoded to still compare equal. A side that
+// cannot be normalized never compares equal.
 func datasetsEqual(want, got map[string]any) bool {
-	return reflect.DeepEqual(normalizeJSON(want), normalizeJSON(got))
+	w, ok := normalizeJSON(want)
+	if !ok {
+		return false
+	}
+	g, ok := normalizeJSON(got)
+	if !ok {
+		return false
+	}
+	return reflect.DeepEqual(w, g)
 }
 
-func normalizeJSON(v any) any {
+func normalizeJSON(v any) (any, bool) {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var out any
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil
+		return nil, false
 	}
-	return out
+	return out, true
 }

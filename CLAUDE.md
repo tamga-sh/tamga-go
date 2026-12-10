@@ -350,8 +350,15 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
 - **Trust anchor.** Offline verification trusts whatever key set it is handed. An app installed
   on a customer's machine must use `NewSigningKeySetFromPublicKeys` with keys compiled into the
   build and must never merge keys fetched with `GetSigningKeySet`/`ListSigningKeys` into it.
-  Never write docs presenting "pinned" and "fetched" as equivalent, and never add "on
-  `UnknownSigningKey`, fetch again" advice for client apps.
+  Never write docs presenting "pinned" and "fetched" as equivalent, and never add "on a failed
+  key-set verification, fetch again" advice for client apps.
+- **A failed key-set verification is always `ErrInvalidSignature`** (`checkout_key_set.go::noKeyVerified`,
+  also used by `VerifyOfflineProofV3`), its message listing the set's kids. Never decode or
+  decrypt an unverified payload to refine the verdict (the old `ErrUnknownSigningKey` did, reading
+  an attacker-controlled kid); the JS, Python and Rust SDKs follow the same rule.
+- **Signed validation replies never verify under a retired key** (`signing_key.go::verifyKeyID`):
+  they are live and signed by the active key. Files and proofs (`verifyAny`, the key-set loops)
+  keep accepting retired keys, because they may predate a rotation.
 - **Offline checks are layered and the order is fixed** (`checkout_license.go::payloadFrom`):
   signature, encryption requirement, decrypt, payload shape, plain-key compare, product/policy,
   exp/iat, license state, entitlements (exact, case-sensitive). Product/policy come BEFORE

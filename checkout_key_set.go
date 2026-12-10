@@ -37,8 +37,6 @@ package tamga
 
 import (
 	"encoding/base64"
-	"encoding/json"
-	"errors"
 	"fmt"
 
 	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
@@ -77,46 +75,23 @@ type VerifiedMachineFile struct {
 	Key SigningKey
 }
 
-// claimsProbe reads nothing but the meta claims out of a decoded payload.
-// Used only on the failure path of the VerifyWithKeySet methods, to recover
-// the kid of a file that verified under no key at all.
-type claimsProbe struct {
-	Meta *LicenseFileClaims `json:"meta"`
-}
-
-// unverifiedKeyID extracts the kid claim from an already-decoded payload
-// whose signature did NOT check out, returning "" when there is nothing
-// readable there.
-//
-// Every caller must treat the result as a diagnostic string and nothing
-// more: it came from bytes no key vouched for. It is used to choose between
-// two rejections, never to accept anything.
-func unverifiedKeyID(plaintext []byte) string {
-	var probe claimsProbe
-	if err := json.Unmarshal(plaintext, &probe); err != nil || probe.Meta == nil {
-		return ""
-	}
-	return probe.Meta.KeyID
-}
-
 // VerifyWithKeySet is (*LicenseFile).Verify against a set of trusted keys
 // instead of a single one — the call that makes an account's signing-key
 // rotation survivable for files already in the field.
 //
-// Verifying against one embedded key reports a file signed before the
-// rotation with exactly the error a forged file produces. Through a key set
-// the outcomes are distinct, and they call for opposite responses:
+// A file signed before a rotation verifies as long as the retired key is
+// still in the set. The outcomes:
 //
 //   - it verifies under some key in the set → success. Inspect
 //     VerifiedLicenseFile.Key.IsRetired() to learn whether that key was the
 //     current one.
-//   - the kid it names is not in the set → *UnknownSigningKeyError, matching
-//     errors.Is(err, ErrUnknownSigningKey). The file is very likely
-//     authentic and the key set is stale: ship an application update
-//     carrying the new public key (a client app must not fetch keys at
-//     runtime to cure this — see SigningKeySet's trust-anchor note; a
-//     vendor backend that owns its connection may refetch). Do NOT report
-//     this to a user as tampering.
+//   - no key in the set verifies it → ErrInvalidSignature, its message
+//     listing the set's kids. The unverified payload is never decoded to
+//     guess why: a file signed by a key this build does not carry and a
+//     forged file look the same, and the kid inside either is
+//     attacker-controlled. Ship new public keys in a release before the
+//     account rotates (a client app must not fetch keys at runtime — see
+//     SigningKeySet's trust-anchor note).
 //   - the file's alg is not one of the two ML-DSA-87 values →
 //     ErrUnsupportedAlgorithm, before any key is tried. Same error, same
 //     ordering, as Verify.
@@ -125,9 +100,6 @@ func unverifiedKeyID(plaintext []byte) string {
 //   - the set holds nothing usable (it is empty) → ErrNoUsableSigningKey.
 //     Nothing about the file was judged, because there was nothing to judge
 //     it against.
-//   - the kid IS in the set and the signature still fails →
-//     ErrInvalidSignature. The named key is right here and does not vouch
-//     for these bytes. That is tampering, not rotation. Refuse the file.
 //
 // Everything past a successful signature check is identical to Verify: the
 // same decode, the same decryption under licenseKey for an
@@ -173,14 +145,7 @@ func (f *LicenseFile) VerifyWithKeySetOptions(keys *SigningKeySet, licenseKey st
 		return &VerifiedLicenseFile{Payload: payload, Key: entry.key}, nil
 	}
 
-	// Nothing verified, so the file is rejected whatever happens next. Only
-	// now is the payload worth decoding, and only for the one claim that
-	// decides which rejection is the honest one.
-	plaintext, derr := f.decodePlaintext(licenseKey)
-	if derr != nil {
-		return nil, unverifiableFileError(derr)
-	}
-	return nil, keySetFailure(keys, unverifiedKeyID(plaintext))
+	return nil, noKeyVerified(keys)
 }
 
 // VerifyWithKeySet is (*MachineFile).Verify against a set of trusted keys —
@@ -220,50 +185,14 @@ func (f *MachineFile) VerifyWithKeySetOptions(keys *SigningKeySet, licenseKey, f
 		return &VerifiedMachineFile{Payload: payload, Key: entry.key}, nil
 	}
 
-	plaintext, derr := f.decodePlaintext(encPrefix, licenseKey, fingerprint)
-	if derr != nil {
-		return nil, unverifiableFileError(derr)
-	}
-	return nil, keySetFailure(keys, unverifiedKeyID(plaintext))
+	return nil, noKeyVerified(keys)
 }
 
-// unverifiableFileError decides what to report when no key verified a file
-// AND its payload could not even be decoded to read the kid. It applies
-// ONLY on that failure path: a decode failure after a key has verified is
-// returned as itself (ErrDecryptionFailed, a base64 error, ...).
-//
-// A missing licence key or fingerprint, or an unsupported alg, is decided
-// entirely by the caller's inputs and the file's public alg string, tells
-// an attacker nothing, and is far more actionable than "invalid signature"
-// — so each is surfaced as itself. Anything else means the bytes are
-// malformed or undecryptable, and after every key has already failed there
-// is nothing to distinguish that from a forgery.
-func unverifiableFileError(err error) error {
-	if errors.Is(err, ErrLicenseKeyRequired) || errors.Is(err, ErrFingerprintRequired) ||
-		errors.Is(err, ErrUnsupportedAlgorithm) {
-		return err
-	}
-	return ErrInvalidSignature
-}
-
-// keySetFailure turns a claimed kid into the right rejection, having
-// established that no key in the set verified the file.
-//
-// The distinction it draws is the entire point of verifying through a key
-// set. A kid the set does not hold means the set is behind the account —
-// the file is probably authentic and the customer should not be refused
-// over it. A kid the set DOES hold, whose key nonetheless rejects the
-// bytes, is tampering: the right key is present and it says no.
-//
-// An unreadable or absent kid falls to ErrInvalidSignature, which fails
-// closed. There is nothing to reason about, so nothing is assumed in the
-// file's favour.
-func keySetFailure(keys *SigningKeySet, kid string) error {
-	if kid == "" {
-		return ErrInvalidSignature
-	}
-	if _, held := keys.find(kid); held {
-		return ErrInvalidSignature
-	}
-	return &UnknownSigningKeyError{KeyID: kid, Available: keys.KeyIDs()}
+// noKeyVerified is the one rejection for a file or proof that no key in the
+// set verifies. The unverified payload is never decoded or decrypted to
+// refine it: a kid read from bytes no key vouched for is attacker-chosen, so
+// "unknown key" and "tampered" cannot be told apart honestly. The message
+// lists the set's own kids, the only trustworthy detail there is.
+func noKeyVerified(keys *SigningKeySet) error {
+	return fmt.Errorf("%w: no key in the supplied set %v verifies it", ErrInvalidSignature, keys.KeyIDs())
 }

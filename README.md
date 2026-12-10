@@ -55,6 +55,13 @@ never a fallback. Upgrade the SDK together with the server release that moved to
   `VerifyOfflineProofV2`, `ParseProof`, `ProofPrefix`, `OfflineProofResult.ProofV2`
   (`OfflineProofResult.Proof` now holds the `v3.` proof), `UnpublishedSigningKeyID` and
   `ErrSigningKeyNotPublished`. `KeyID` hashes the decoded SPKI DER with SHA-384.
+- **One failure verdict for key sets.** When no key in the set verifies a file or proof,
+  `VerifyWithKeySet` and `VerifyOfflineProofV3` return `ErrInvalidSignature` (its message lists the
+  set's kids) and never decode the unverified payload. `ErrUnknownSigningKey` and
+  `UnknownSigningKeyError` are removed; code that matched them should match
+  `ErrInvalidSignature`. Signed validation replies no longer verify under a key the set marks
+  retired. New: `ErrCertificateLabel`, returned when a certificate's `BEGIN`/`END` label is not
+  the kind the parser expects.
 - A policy or license `scheme` is `ML_DSA_87_SIGN` or null (null means the same). Reading one with
   any other value never fails; `tamga.ResolveScheme(scheme).Supported()` tells you whether it is
   one this SDK can verify.
@@ -721,14 +728,19 @@ key, trailing bytes, a wrong length).
 ### Key rotation (`VerifyWithKeySet`)
 
 When an account rotates its ML-DSA-87 signing key, a file signed **before** the rotation is still
-authentic — but against the single current key it fails with `ErrInvalidSignature`, the same
-error a forgery produces. A paying customer gets locked out and the error points support at the
-wrong problem.
+authentic, but against the single current key it fails with `ErrInvalidSignature`. A paying
+customer gets locked out.
 
-`VerifyWithKeySet` verifies against every key in a set, so the two outcomes stop being the same
-error. **The set must be compiled into your build** — see the trust-anchor rule in the
-[checklist](#secure-integration-checklist): never build it from `GET /signing-keys` inside an
-application that runs on a customer's machine.
+`VerifyWithKeySet` verifies against every key in a set, so a file signed by a retired key that is
+still in the set verifies. **The set must be compiled into your build** — see the trust-anchor rule
+in the [checklist](#secure-integration-checklist): never build it from `GET /signing-keys` inside
+an application that runs on a customer's machine. Ship the new public key in a release *before*
+the account rotates, and keep the retired keys in the set.
+
+When no key in the set verifies the file, the answer is always `ErrInvalidSignature`, and its
+message lists the kids the set holds. The SDK never decodes or decrypts the unverified payload to
+guess whether the file was signed by a key your build lacks or forged: the `kid` inside it is
+attacker-controlled until a signature vouches for it, so both look the same.
 
 ```go
 // Current and retired keys, compiled in. A rotation adds a key; it never
@@ -739,8 +751,6 @@ if err != nil {
 }
 
 verified, err := file.VerifyWithKeySet(keys, licenseKey)
-
-var unknownKey *tamga.UnknownSigningKeyError
 switch {
 case err == nil:
 	if verified.Key.IsRetired() {
@@ -750,19 +760,16 @@ case err == nil:
 	}
 	fmt.Println(verified.Payload.Data.Attributes.Status)
 
-case errors.Is(err, tamga.ErrUnknownSigningKey):
-	// NOT a forgery. The file names a key this set does not hold, which is
-	// what a genuine post-rotation file looks like to a build that predates
-	// the rotation. The remedy is a release that carries the new public key
-	// — do not make the app fetch keys to cure it.
-	errors.As(err, &unknownKey)
-	log.Printf("build predates a rotation: file names %s, we hold %v", unknownKey.KeyID, unknownKey.Available)
-
 case errors.Is(err, tamga.ErrInvalidSignature):
-	// The key it names IS in the set and rejects these bytes. Refuse it.
-	log.Print("tampered file")
+	// No key in this build's set vouches for these bytes. Refuse the file;
+	// the error names the kids the set holds, for a support log.
+	log.Print(err)
 }
 ```
+
+Signed validation replies are stricter still: they are live, always signed by the account's
+active key, and verified only against the key their `keyid` names, which must not be retired. A
+retired key in the set keeps verifying old files and proofs, never a fresh verdict.
 
 `VerifyWithKeySetOptions` takes the same `VerifyOption`s as `VerifyWithOptions`.
 `(*MachineFile).VerifyWithKeySet` takes the same set alongside the license key and fingerprint.
@@ -773,8 +780,7 @@ fetching through someone else's connection. `ListSigningKeys` / `GetSigningKeySe
 vendor backends and tooling that control their own connection. Keys you hold are indexed
 by `tamga.KeyID(publicKeyB64)`, the `kid` a file signed with that key will name — note it hashes
 the **decoded SPKI DER** (SHA-384, first 8 bytes, lower-case hex), not the base64 text. `NewSigningKeySetFromPublicKeys` is strict on
-purpose: a mistyped key fails at startup rather than reporting every genuine file in the field
-as signed by an unknown key.
+purpose: a mistyped key fails at startup rather than rejecting every genuine file in the field.
 
 Both existing entry points are untouched: `Verify` keeps its exact signature and remains the
 right call when you hold one key and know it.

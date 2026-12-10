@@ -249,8 +249,8 @@ func TestLicenseFileVerify_RejectsTamperedCiphertext(t *testing.T) {
 
 // TestLicenseFileVerify_AlgGateRunsBeforeTheSignature pins D17 for both
 // license-file entry points. The key handed in does NOT match the signer,
-// so if the signature ran first every case would fail as ErrInvalidSignature
-// (single key) or ErrUnknownSigningKey (key set); the alg gate must reject
+// so if the signature ran first every case would fail as ErrInvalidSignature;
+// the alg gate must reject
 // the file before any key is consulted, and say so as ErrUnsupportedAlgorithm.
 func TestLicenseFileVerify_AlgGateRunsBeforeTheSignature(t *testing.T) {
 	_, priv := testMLDSAKeypair(t)
@@ -293,7 +293,7 @@ func TestLicenseFileVerify_AlgGateRunsBeforeTheSignature(t *testing.T) {
 			if !errors.Is(err, ErrUnsupportedAlgorithm) {
 				t.Errorf("VerifyWithKeySet() error = %v, want ErrUnsupportedAlgorithm", err)
 			}
-			if errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrUnknownSigningKey) {
+			if errors.Is(err, ErrInvalidSignature) {
 				t.Errorf("VerifyWithKeySet() rejected alg %q as a key problem (%v); the gate must run before any key is tried", alg, err)
 			}
 		})

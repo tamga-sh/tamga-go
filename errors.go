@@ -341,6 +341,13 @@ var (
 	// unknown one is reported identically from every entry point and never as
 	// ErrInvalidSignature.
 	ErrUnsupportedAlgorithm = errors.New("tamga: unsupported checkout file algorithm")
+	// ErrCertificateLabel is returned by ParseLicenseFile and
+	// ParseMachineFile when the certificate's BEGIN/END lines are not the
+	// ones for the kind the caller asked to parse — a machine file handed to
+	// ParseLicenseFile, or the reverse. The label is not signed, so it never
+	// selects how a file is verified: the caller's choice of parser does,
+	// and a label that disagrees with it is a rejection.
+	ErrCertificateLabel = errors.New("tamga: the certificate's BEGIN/END label is not the expected kind")
 	// ErrDecryptionFailed is returned when the signature VERIFIED and the
 	// AES-256-GCM open then failed. After a good signature that can only
 	// mean the wrong license key — or, for a machine file, the wrong

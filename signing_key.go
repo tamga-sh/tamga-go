@@ -203,8 +203,8 @@ type SigningKeySet struct {
 // whole key history, so one unusable row — a retired classical key, a future
 // algorithm, a key that does not parse as an ML-DSA-87 SPKI — must not strand every
 // file the account has already signed. Such rows are skipped; a file naming
-// one then surfaces as an *UnknownSigningKeyError carrying the `kid`, which
-// is the honest answer. Compare Len against the number of resources you
+// one then fails as ErrInvalidSignature, with the kids the set does hold in
+// the message. Compare Len against the number of resources you
 // passed in if you need to know something was dropped.
 //
 // Keys are indexed by the resource's own ID, which IS the `kid` — the
@@ -304,8 +304,7 @@ func (s *SigningKeySet) Len() int {
 }
 
 // KeyIDs lists the `kid`s this set can verify against, in the order they
-// were supplied. Worth logging next to an *UnknownSigningKeyError to show
-// what the set did hold.
+// were supplied. A failed key-set verification names them in its message.
 func (s *SigningKeySet) KeyIDs() []string {
 	if s == nil {
 		return nil
@@ -380,12 +379,14 @@ func (s *SigningKeySet) verifyAny(sigContext, kid string, message, sig []byte) b
 }
 
 // verifyKeyID reports whether sig verifies under the key named by kid, and
-// only that key. Signed validation responses use it: their keyid is part of
-// the signature parameters, and trying every key would let a verdict signed
-// with a retired (or leaked) key that is still in the set pass forever.
+// only that key, provided the key is not retired. Signed validation responses
+// use it: they are live and always signed by the active key, so their keyid
+// picks the one key tried, and a retired (or leaked) key that is still in the
+// set — kept there for files issued before a rotation — never vouches for a
+// verdict.
 func (s *SigningKeySet) verifyKeyID(sigContext, kid string, message, sig []byte) bool {
 	e, ok := s.find(kid)
-	return ok && internalcrypto.VerifyMLDSA87(e.publicKey, sigContext, message, sig)
+	return ok && !e.key.IsRetired() && internalcrypto.VerifyMLDSA87(e.publicKey, sigContext, message, sig)
 }
 
 // Mismatched lists the published ids whose key material does not hash to
@@ -410,63 +411,11 @@ func (s *SigningKeySet) Mismatched() []string {
 	return out
 }
 
-// Sentinel errors for key-set verification. Both are local, offline
-// conditions raised by VerifyWithKeySet — none is an API response — and all
-// three are deliberately distinct from ErrInvalidSignature, because
-// "authentic file, wrong or missing key" and "this file was tampered with"
-// are different incidents that call for opposite responses: ship the new key
-// and let the customer in, versus refuse the customer.
-var (
-	// ErrUnknownSigningKey is returned when a file's `kid` claim names a
-	// key the supplied SigningKeySet does not hold.
-	//
-	// ⚠️ This is NOT a forgery. It is what a genuine file signed before a
-	// key rotation produces against a key set that has not caught up — a
-	// cached set, or an application shipped with one pinned key. A tampered
-	// file whose `kid` IS known fails as ErrInvalidSignature instead.
-	//
-	// The remedy is an application update carrying the new public key. Do
-	// NOT make a client app fetch keys on this error: that hands the choice
-	// of trusted keys to whoever controls the connection. (A vendor backend
-	// that owns its connection may refetch with (*Client).GetSigningKeySet.)
-	// The accompanying *UnknownSigningKeyError carries the claimed `kid` and
-	// the ones the set held.
-	ErrUnknownSigningKey = errors.New("tamga: no signing key for the kid this file names")
-
-	// ErrNoUsableSigningKey is returned when the set holds no key that
-	// could verify this file even in principle — an empty set.
-	//
-	// A configuration problem rather than a rotation one: nothing about
-	// the file has been judged, because there was nothing to judge it
-	// against.
-	ErrNoUsableSigningKey = errors.New("tamga: the signing key set holds no key that can verify this file")
-)
-
-// UnknownSigningKeyError reports a file whose `kid` claim names no key in
-// the set it was verified against, carrying enough detail to tell an
-// operator what to do next.
-//
-// Match the class with errors.Is(err, ErrUnknownSigningKey). Use errors.As to
-// read KeyID and Available.
-type UnknownSigningKeyError struct {
-	// KeyID is the `kid` the file claims, verbatim and unverified. It came
-	// from bytes whose signature did not check out under any key held, so
-	// treat it as a diagnostic string and nothing more.
-	//
-	// It leads the struct only to satisfy govet's fieldalignment check.
-	KeyID string
-	// Available is the set of `kid`s that were actually held, for a log
-	// line next to KeyID.
-	Available []string
-}
-
-func (e *UnknownSigningKeyError) Error() string {
-	return fmt.Sprintf("tamga: no signing key for kid %s in the supplied key set; it holds %v", e.KeyID, e.Available)
-}
-
-// Unwrap reports ErrUnknownSigningKey, so errors.Is(err, ErrUnknownSigningKey)
-// matches.
-func (e *UnknownSigningKeyError) Unwrap() error { return ErrUnknownSigningKey }
+// ErrNoUsableSigningKey is returned when the set holds no key that could
+// verify a file or proof even in principle — an empty set. It is a local
+// configuration problem, distinct from ErrInvalidSignature: nothing about the
+// file has been judged, because there was nothing to judge it against.
+var ErrNoUsableSigningKey = errors.New("tamga: the signing key set holds no key that can verify this file")
 
 // ListSigningKeys reads every signing key the account has held,
 // retired ones included.
@@ -522,8 +471,7 @@ func (c *Client) ListSigningKeys(ctx context.Context) ([]SigningKey, error) {
 // For a vendor backend, one call is worth holding for the life of the
 // process: a rotation ADDS a key rather than invalidating the ones already
 // there, so a cached set only goes stale for files signed after it was
-// fetched — the condition ErrUnknownSigningKey names. There is nothing to
-// poll.
+// fetched. There is nothing to poll.
 //
 //	keys, err := client.GetSigningKeySet(ctx)
 //	if err != nil {
