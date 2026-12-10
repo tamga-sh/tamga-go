@@ -66,6 +66,9 @@ func TestAESGCM_RejectsWrongNonceLength(t *testing.T) {
 	var key [32]byte
 	copy(key[:], "0123456789abcdef0123456789abcdef")
 	shortNonce := make([]byte, 5)
+	if _, err := rand.Read(shortNonce); err != nil {
+		t.Fatalf("rand.Read() error = %v", err)
+	}
 	if _, err := SealAESGCM(key, shortNonce, []byte("payload")); err == nil {
 		t.Fatal("SealAESGCM() succeeded with a short nonce, want an error")
 	}
