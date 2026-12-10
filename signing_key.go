@@ -140,6 +140,18 @@ func (k SigningKey) IsRetired() bool {
 	return k.Attributes.Retired != nil
 }
 
+// signingKeyStatusActive is the only status that makes a key live.
+const signingKeyStatusActive = "active"
+
+// isLive reports whether the key may vouch for a signed validation reply:
+// its status is exactly "active" and it carries no retired value. Anything
+// else — a missing, unknown or differently cased status — is not live. Files
+// and proofs do not use this: they accept every key in the set. Keys pinned
+// with NewSigningKeySetFromPublicKeys are built active.
+func (k SigningKey) isLive() bool {
+	return k.Attributes.Status == signingKeyStatusActive && k.Attributes.Retired == nil
+}
+
 // signingKeyEntry is one usable member of a SigningKeySet: the resource as
 // published, its parsed ML-DSA-87 public key, and the id KeyID derives from
 // the key locally — kept alongside the served id so a mismatch between the
@@ -271,6 +283,7 @@ func NewSigningKeySetFromPublicKeys(publicKeysBase64 ...string) (*SigningKeySet,
 				Attributes: SigningKeyAttributes{
 					Algorithm: mlDSA87Algorithm,
 					PublicKey: b64,
+					Status:    signingKeyStatusActive,
 				},
 			},
 			publicKey:  pub,
@@ -379,14 +392,14 @@ func (s *SigningKeySet) verifyAny(sigContext, kid string, message, sig []byte) b
 }
 
 // verifyKeyID reports whether sig verifies under the key named by kid, and
-// only that key, provided the key is not retired. Signed validation responses
+// only that key, provided the key is live (status "active", not retired). Signed validation responses
 // use it: they are live and always signed by the active key, so their keyid
 // picks the one key tried, and a retired (or leaked) key that is still in the
 // set — kept there for files issued before a rotation — never vouches for a
 // verdict.
 func (s *SigningKeySet) verifyKeyID(sigContext, kid string, message, sig []byte) bool {
 	e, ok := s.find(kid)
-	return ok && !e.key.IsRetired() && internalcrypto.VerifyMLDSA87(e.publicKey, sigContext, message, sig)
+	return ok && e.key.isLive() && internalcrypto.VerifyMLDSA87(e.publicKey, sigContext, message, sig)
 }
 
 // Mismatched lists the published ids whose key material does not hash to

@@ -356,7 +356,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   also used by `VerifyOfflineProofV3`), its message listing the set's kids. Never decode or
   decrypt an unverified payload to refine the verdict (the old `ErrUnknownSigningKey` did, reading
   an attacker-controlled kid); the JS, Python and Rust SDKs follow the same rule.
-- **Signed validation replies never verify under a retired key** (`signing_key.go::verifyKeyID`):
+- **Signed validation replies verify only under a live key** (`signing_key.go::verifyKeyID`, `isLive`: status exactly `"active"` and no `retired`; pinned keys are built active):
   they are live and signed by the active key. Files and proofs (`verifyAny`, the key-set loops)
   keep accepting retired keys, because they may predate a rotation.
 - **Offline checks are layered and the order is fixed** (`checkout_license.go::payloadFrom`):

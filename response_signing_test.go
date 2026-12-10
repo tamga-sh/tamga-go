@@ -720,3 +720,63 @@ func TestResponseSignature_RequestHeaderNamesMLDSA87(t *testing.T) {
 		t.Fatalf("Tamga-Accept-Signature = %q, want %q", accept, want)
 	}
 }
+
+// TestResponseSignature_OnlyAnActiveStatusIsLive: a fetched key vouches for a
+// reply only when its status is exactly "active" and it has no retired value.
+// A key the set holds under any other status still verifies files.
+func TestResponseSignature_OnlyAnActiveStatusIsLive(t *testing.T) {
+	f := loadSignatureVectors(t)
+	v := f.Cases[0]
+	lic, err := ParseLicenseFile(loadSharedVectors(t).LicenceFile.Plain.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lic.Now = at(vectorIssuedAt + 3600)
+	retiredAt := "2026-01-01T00:00:00Z"
+
+	for _, tt := range []struct {
+		retired *string
+		status  string
+		live    bool
+	}{
+		{status: "active", live: true},
+		{status: "active", retired: &retiredAt},
+		{status: "retired"},
+		{status: ""},
+		{status: "Active"},
+		{status: "ACTIVE"},
+		{status: " active"},
+		{status: "pending"},
+		{status: "revoked"},
+	} {
+		t.Run(fmt.Sprintf("status %q retired %v", tt.status, tt.retired != nil), func(t *testing.T) {
+			key := signingKeyResource(f.KID, mlDSA87Algorithm, f.PublicKeyB64, tt.retired)
+			key.Attributes.Status = tt.status
+			set := NewSigningKeySet([]SigningKey{key})
+			if set.Len() != 1 {
+				t.Fatalf("the key was dropped from the set: %v", set.KeyIDs())
+			}
+
+			_, err := verifyVector(t, set, v, v.Response.Envelope)
+			if tt.live && err != nil {
+				t.Fatalf("live key refused a genuine reply: %v", err)
+			}
+			if !tt.live {
+				wantStep(t, err, stepSignature)
+			}
+			if _, err := lic.VerifyWithKeySet(set, ""); err != nil {
+				t.Fatalf("a licence file must verify under any key in the set: %v", err)
+			}
+		})
+	}
+
+	t.Run("pinned key is live", func(t *testing.T) {
+		pinned, err := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := verifyVector(t, pinned, v, v.Response.Envelope); err != nil {
+			t.Fatalf("pinned key refused a genuine reply: %v", err)
+		}
+	})
+}
