@@ -1,0 +1,201 @@
+package tamga
+
+// context_binding_test.go pins the domain separation between the signed
+// formats. The caller's choice of verifier decides the expected kind: the
+// parser for that kind requires its own BEGIN label, and the verifier uses
+// that kind's FIPS 204 context string. Nothing in the file (label, alg,
+// payload) ever selects the context, so a genuine file of one kind never
+// passes as the other.
+
+import (
+	"encoding/base64"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+const (
+	licenceLabels = licenseFilePEMHeader + "|" + licenseFilePEMFooter
+	machineLabels = machineFilePEMHeader + "|" + machineFilePEMFooter
+)
+
+// relabel swaps a certificate's BEGIN/END lines for another kind's, keeping
+// the signed body byte for byte.
+func relabel(pem, from, to string) string {
+	f, tt := strings.Split(from, "|"), strings.Split(to, "|")
+	return strings.Replace(strings.Replace(pem, f[0], tt[0], 1), f[1], tt[1], 1)
+}
+
+func TestContextBinding_WrongContextVectorsAreRejected(t *testing.T) {
+	v := loadSharedVectors(t)
+	pub := v.publicKey(t)
+	keys, err := NewSigningKeySetFromPublicKeys(v.Key.PublicKeySPKIB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wc := v.WrongContext
+	if wc.MachineFileSignedAsLicenceFile == "" || wc.LicenceFileSignedAsMachineFile == "" || wc.MachineFileSignedWithEmptyContext == "" {
+		t.Fatal("the vector file has no complete wrong_context set")
+	}
+
+	machineCases := map[string]string{
+		"machine file signed with the licence-file context": wc.MachineFileSignedAsLicenceFile,
+		"machine file signed with an empty context":         wc.MachineFileSignedWithEmptyContext,
+	}
+	for name, pem := range machineCases {
+		t.Run(name, func(t *testing.T) {
+			file, err := ParseMachineFile(pem)
+			if err != nil {
+				t.Fatalf("ParseMachineFile() error = %v", err)
+			}
+			file.Now = at(vectorIssuedAt + 3600)
+			if _, err := file.Verify(pub, "", ""); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("Verify() error = %v, want ErrInvalidSignature", err)
+			}
+			if _, err := file.VerifyWithKeySet(keys, "", ""); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("VerifyWithKeySet() error = %v, want ErrInvalidSignature", err)
+			}
+		})
+	}
+
+	t.Run("licence file signed with the machine-file context", func(t *testing.T) {
+		file, err := ParseLicenseFile(wc.LicenceFileSignedAsMachineFile)
+		if err != nil {
+			t.Fatalf("ParseLicenseFile() error = %v", err)
+		}
+		file.Now = at(vectorIssuedAt + 3600)
+		if _, err := file.Verify(pub, ""); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("Verify() error = %v, want ErrInvalidSignature", err)
+		}
+		if _, err := file.VerifyWithKeySet(keys, ""); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("VerifyWithKeySet() error = %v, want ErrInvalidSignature", err)
+		}
+	})
+}
+
+// TestContextBinding_GenuineFileOfTheOtherKindIsRejected is the cross-kind
+// test: a genuine machine file handed to the licence-file verifier, and a
+// genuine licence file handed to the machine-file verifier, are refused —
+// as delivered (wrong BEGIN label) and relabelled (right label, wrong context).
+func TestContextBinding_GenuineFileOfTheOtherKindIsRejected(t *testing.T) {
+	v := loadSharedVectors(t)
+	pub := v.publicKey(t)
+	keys, err := NewSigningKeySetFromPublicKeys(v.Key.PublicKeySPKIB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx := loadServerMachineFixtures(t)["ml_dsa_87_plain_valid"]
+	serverPEM, err := os.ReadFile(serverMachineFixtureDir + "/" + fx.File)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKeys, err := NewSigningKeySetFromPublicKeys(fx.PublicKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sanity: each genuine file verifies under its own verifier.
+	lic, err := ParseLicenseFile(v.LicenceFile.Plain.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lic.Now = at(vectorIssuedAt + 3600)
+	if _, verifyErr := lic.Verify(pub, ""); verifyErr != nil {
+		t.Fatalf("the genuine licence file does not verify as a licence file: %v", verifyErr)
+	}
+	mach, err := ParseMachineFile(string(serverPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mach.Now = atIssue()
+	if _, err := mach.VerifyWithKeySet(serverKeys, "", fx.Fingerprint); err != nil {
+		t.Fatalf("the genuine machine file does not verify as a machine file: %v", err)
+	}
+
+	machineFiles := map[string]struct {
+		keys *SigningKeySet
+		pem  string
+	}{
+		"shared-vector machine file": {keys: keys, pem: v.MachineFile.Certificate},
+		"server machine file":        {keys: serverKeys, pem: string(serverPEM)},
+	}
+	for name, mf := range machineFiles {
+		t.Run(name+" to the licence-file parser", func(t *testing.T) {
+			if _, err := ParseLicenseFile(mf.pem); err == nil {
+				t.Fatal("ParseLicenseFile() accepted a MACHINE FILE label")
+			}
+		})
+		t.Run(name+" relabelled as a licence file", func(t *testing.T) {
+			file, err := ParseLicenseFile(relabel(mf.pem, machineLabels, licenceLabels))
+			if err != nil {
+				t.Fatalf("ParseLicenseFile() error = %v", err)
+			}
+			file.Now = atIssue()
+			if _, err := file.VerifyWithKeySet(mf.keys, ""); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("VerifyWithKeySet() error = %v, want ErrInvalidSignature", err)
+			}
+			if mf.keys == keys {
+				if _, err := file.Verify(pub, ""); !errors.Is(err, ErrInvalidSignature) {
+					t.Fatalf("Verify() error = %v, want ErrInvalidSignature", err)
+				}
+			}
+		})
+	}
+
+	for name, pem := range map[string]string{
+		"plain licence file":     v.LicenceFile.Plain.Certificate,
+		"encrypted licence file": v.LicenceFile.Encrypted.Certificate,
+	} {
+		t.Run(name+" to the machine-file parser", func(t *testing.T) {
+			if _, err := ParseMachineFile(pem); err == nil {
+				t.Fatal("ParseMachineFile() accepted a LICENSE FILE label")
+			}
+		})
+		t.Run(name+" relabelled as a machine file", func(t *testing.T) {
+			file, err := ParseMachineFile(relabel(pem, licenceLabels, machineLabels))
+			if err != nil {
+				t.Fatalf("ParseMachineFile() error = %v", err)
+			}
+			file.Now = at(vectorIssuedAt + 3600)
+			if _, err := file.Verify(pub, v.LicenceFile.Encrypted.LicenseKey, "any"); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("Verify() error = %v, want ErrInvalidSignature", err)
+			}
+			if _, err := file.VerifyWithKeySet(keys, v.LicenceFile.Encrypted.LicenseKey, "any"); !errors.Is(err, ErrInvalidSignature) {
+				t.Fatalf("VerifyWithKeySet() error = %v, want ErrInvalidSignature", err)
+			}
+		})
+	}
+
+	t.Run("pair verifier with the two files swapped", func(t *testing.T) {
+		_, err := VerifyLicenseAndMachine(v.MachineFile.Certificate, v.LicenceFile.Plain.Certificate, "", "fp", keys,
+			WithClock(func() int64 { return vectorIssuedAt + 3600 }))
+		if err == nil {
+			t.Fatal("VerifyLicenseAndMachine() accepted swapped files")
+		}
+	})
+}
+
+// TestContextBinding_ProofIsNotAFileSignature: a signature over a proof's
+// payload segment made with a file context does not verify as a proof, and a
+// proof signature over a licence file's enc does not verify as a licence file.
+func TestContextBinding_ProofIsNotAFileSignature(t *testing.T) {
+	v := loadSharedVectors(t)
+	priv := v.privateKey(t)
+	pub := v.publicKey(t)
+
+	lic, err := ParseLicenseFile(v.LicenceFile.Plain.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lic.Sig = encodeStd(signMLDSA(priv, ctxProof, []byte(lic.Enc)))
+	if _, err := lic.Verify(pub, ""); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("licence file with a proof-context signature: error = %v, want ErrInvalidSignature", err)
+	}
+	lic.Sig = encodeStd(signMLDSA(priv, ctxResponse, []byte(lic.Enc)))
+	if _, err := lic.Verify(pub, ""); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("licence file with a response-context signature: error = %v, want ErrInvalidSignature", err)
+	}
+}
+
+func encodeStd(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
