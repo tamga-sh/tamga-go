@@ -42,43 +42,97 @@ func flipOneBase64Char(t *testing.T, s string) string {
 }
 
 // TestMachineFileVerify_SharedVector runs the shared machine-file vector
-// through parse -> signature -> decode. Its payload is minimal (no
-// license_id/policy_id), so the full pipeline ends at the payload-shape check;
-// reaching it proves the signature verified under the vector key.
+// through the full verify path at a trusted time one hour after issue: alg,
+// signature with the machine-file context, decode, payload shape (license_id
+// and policy_id are required), fingerprint compare and the signed exp.
 func TestMachineFileVerify_SharedVector(t *testing.T) {
 	v := loadSharedVectors(t)
 	pub := v.publicKey(t)
-
-	file, err := ParseMachineFile(v.MachineFile.Certificate)
-	if err != nil {
-		t.Fatalf("ParseMachineFile() error = %v", err)
+	const (
+		fingerprint = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+		machineID   = "01936f3e-0000-7000-8000-00000000e001"
+		licenseID   = "01936f3e-0000-7000-8000-00000000b001"
+		policyID    = "01936f3e-0000-7000-8000-00000000c001"
+	)
+	fresh := func(t *testing.T) *MachineFile {
+		t.Helper()
+		file, err := ParseMachineFile(v.MachineFile.Certificate)
+		if err != nil {
+			t.Fatalf("ParseMachineFile() error = %v", err)
+		}
+		file.Now = at(vectorIssuedAt + 3600)
+		return file
 	}
+	file := fresh(t)
 	if file.Alg != AlgBase64MLDSA87 {
 		t.Fatalf("Alg = %q", file.Alg)
 	}
-	if _, err = file.Verify(pub, "", ""); !errors.Is(err, ErrInvalidPayload) {
-		t.Fatalf("Verify() error = %v, want ErrInvalidPayload (signature passed; the vector payload carries no license_id/policy_id)", err)
-	}
-	plaintext, err := file.decodePlaintext("base64", "", "")
-	if err != nil {
-		t.Fatalf("decodePlaintext() error = %v", err)
-	}
-	if string(plaintext) != v.MachineFile.PayloadJSON {
-		t.Fatalf("decoded payload = %s, want %s", plaintext, v.MachineFile.PayloadJSON)
-	}
 
-	other := mustParseSPKI(t, v.OtherPublicKeySPKIB64)
-	if _, err = file.Verify(other, "", ""); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("Verify(other key) error = %v, want ErrInvalidSignature", err)
+	payload, err := file.VerifyWithOptions(pub, "", fingerprint,
+		WithExpectedLicenseID(licenseID), WithExpectedPolicyIDs(policyID), WithRequireExpiry())
+	if err != nil {
+		t.Fatalf("VerifyWithOptions() error = %v", err)
+	}
+	attrs := payload.Data.Attributes
+	if payload.Data.ID != machineID || attrs.LicenseID != licenseID || attrs.PolicyID != policyID ||
+		attrs.Fingerprint != fingerprint || attrs.Name == nil || *attrs.Name != "vector-machine" {
+		t.Fatalf("payload = %+v, want the vector machine", payload.Data)
+	}
+	if payload.Claims.KeyID != v.Key.KID || payload.Claims.ID != "vector-jti-0002" || payload.Claims.ExpiresAt != 1796083200 {
+		t.Fatalf("claims = %+v", payload.Claims)
+	}
+	if string(payload.Raw) != v.MachineFile.PayloadJSON {
+		t.Fatalf("Raw = %s, want the signed payload %s", payload.Raw, v.MachineFile.PayloadJSON)
 	}
 
 	keys, err := NewSigningKeySetFromPublicKeys(v.OtherPublicKeySPKIB64, v.Key.PublicKeySPKIB64)
 	if err != nil {
 		t.Fatalf("key set: %v", err)
 	}
-	if _, err := file.VerifyWithKeySet(keys, "", ""); !errors.Is(err, ErrInvalidPayload) {
-		t.Fatalf("VerifyWithKeySet() error = %v, want ErrInvalidPayload", err)
+	verified, err := fresh(t).VerifyWithKeySet(keys, "", fingerprint)
+	if err != nil {
+		t.Fatalf("VerifyWithKeySet() error = %v", err)
 	}
+	if verified.Key.ID != v.Key.KID {
+		t.Fatalf("verified under %q, want %q", verified.Key.ID, v.Key.KID)
+	}
+
+	t.Run("other key", func(t *testing.T) {
+		if _, err := fresh(t).Verify(mustParseSPKI(t, v.OtherPublicKeySPKIB64), "", fingerprint); !errors.Is(err, ErrInvalidSignature) {
+			t.Fatalf("error = %v, want ErrInvalidSignature", err)
+		}
+	})
+	t.Run("other fingerprint", func(t *testing.T) {
+		if _, err := fresh(t).Verify(pub, "", "another-fingerprint"); !errors.Is(err, ErrFingerprintMismatch) {
+			t.Fatalf("error = %v, want ErrFingerprintMismatch", err)
+		}
+	})
+	t.Run("other licence", func(t *testing.T) {
+		_, err := fresh(t).VerifyWithOptions(pub, "", fingerprint, WithExpectedLicenseID("01936f3e-0000-7000-8000-00000000b002"))
+		if !errors.Is(err, ErrLicenseMismatch) {
+			t.Fatalf("error = %v, want ErrLicenseMismatch", err)
+		}
+	})
+	t.Run("past exp", func(t *testing.T) {
+		f := fresh(t)
+		f.Now = at(1796083200 + 3600)
+		var expired *ExpiredError
+		if _, err := f.Verify(pub, "", fingerprint); !errors.As(err, &expired) || expired.Machine == nil {
+			t.Fatalf("error = %v, want *ExpiredError carrying the machine", err)
+		}
+	})
+	t.Run("pair with the vector licence file", func(t *testing.T) {
+		vectorKeys, err := NewSigningKeySetFromPublicKeys(v.Key.PublicKeySPKIB64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = VerifyLicenseAndMachine(v.LicenceFile.Plain.Certificate, v.MachineFile.Certificate, "", fingerprint, vectorKeys,
+			WithClock(func() int64 { return vectorIssuedAt + 3600 }),
+			WithExpectedProductID("01936f3e-0000-7000-8000-00000000d001"))
+		if err != nil {
+			t.Fatalf("VerifyLicenseAndMachine() error = %v", err)
+		}
+	})
 }
 
 // TestMachineFileVerify_SharedVectorNegativeCases mutates the real vector.

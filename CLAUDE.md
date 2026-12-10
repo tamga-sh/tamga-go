@@ -362,8 +362,10 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   only by the fingerprint compare. `license_id` and `policy_id`
   are REQUIRED on every verified `.machine` at every entry point (absent => `ErrInvalidPayload`;
   the server has signed both since 2026-09-06). There is no seam that skips the requirement. The
-  shared machine vector's payload is minimal and lacks both, so it ends at that check by design;
-  the server-generated fixtures in `testdata/server-machine-file-fixtures/` carry full payloads.
+  shared licence and machine vectors carry the full resource attributes (no `account_id`, which
+  the real resources never had), so both run the whole verify path, and together they pass
+  `VerifyLicenseAndMachine`; the server-generated fixtures in
+  `testdata/server-machine-file-fixtures/` are full payloads too.
 - **Redirects and body size.** Every API response is size-capped (`http_hardening.go`) and API
   calls refuse redirects to another host or from https to http; the artifact download path keeps
   its own `noRedirectClient`/credential-free fetch.

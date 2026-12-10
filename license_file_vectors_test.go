@@ -36,12 +36,20 @@ func TestLicenseFileVerify_SharedVectors(t *testing.T) {
 				t.Fatalf("Alg = %q, want %q", file.Alg, tc.wantAlg)
 			}
 			file.Now = at(vectorIssuedAt + 3600)
-			payload, err := file.Verify(pub, tc.licenseKey)
+			payload, err := file.VerifyWithOptions(pub, tc.licenseKey,
+				WithExpectedProductID("01936f3e-0000-7000-8000-00000000d001"),
+				WithExpectedPolicyIDs("01936f3e-0000-7000-8000-00000000c001"),
+				WithRequireExpiry())
 			if err != nil {
-				t.Fatalf("Verify() error = %v", err)
+				t.Fatalf("VerifyWithOptions() error = %v", err)
 			}
-			if payload.Data.ID != "01936f3e-0000-7000-8000-00000000b001" || payload.Claims.KeyID != v.Key.KID {
+			attrs := payload.Data.Attributes
+			if payload.Data.ID != "01936f3e-0000-7000-8000-00000000b001" || payload.Claims.KeyID != v.Key.KID ||
+				attrs.Key == nil || *attrs.Key != "TAMGA-VECTOR-KEY-0001" || attrs.Status != "ACTIVE" {
 				t.Fatalf("payload = %+v / claims %+v, want the vector licence and kid", payload.Data, payload.Claims)
+			}
+			if string(payload.Raw) != tc.wantPayload {
+				t.Fatalf("Raw = %s, want the signed payload", payload.Raw)
 			}
 			plaintext, err := file.decodePlaintext(tc.licenseKey)
 			if err != nil {

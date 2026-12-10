@@ -1,7 +1,7 @@
 # ML-DSA-87 conformance vectors
 
 Byte-for-byte copies of the shared cross-SDK vectors of the Tamga API
-(`feat/p384-signing-migration` at `3551a92`, expected to ship as API 0.6.0):
+(`feat/p384-signing-migration` at `908f22c`, expected to ship as API 0.6.0):
 
 | File here | Source in `tamga-api` |
 |---|---|
@@ -19,13 +19,16 @@ Never assert that a signature this SDK produces equals a committed one. The
 private keys inside are throwaway test keys (PKCS#8 seed form) that exist so
 tests can mint extra, differently shaped payloads; they protect nothing.
 
+The licence and machine file vectors carry every attribute the server's
+resource serializes (and no `account_id`), so both run the full verify path.
+
 sha256 of the copies:
 
 | File | sha256 |
 |---|---|
-| `ml_dsa_vectors.json` | `b4b46b4d206e23ad61e15ef79c1b1b604f83b3051cc119125e5777a20149ea36` |
-| `offline-proof-v3.json` | `bc4e729ff7d765f89aa4aea0811d02b5a98c178f9ca26f7ab606257a2eb86f41` |
-| `response-signature.json` | `8cb30147a697fa7066aa45790d377c8386fdb2405ea1eff9a43c03c3820bfcb2` |
+| `ml_dsa_vectors.json` | `fd7c5a1e0ff9ea1d7cfc10beb2cd0f889ac24fc47f2c726fb175facce26cbb83` |
+| `offline-proof-v3.json` | `03d97459cabaa3675f162d70a728503fb27d05a0848d9e51fcda1e1229c3b690` |
+| `response-signature.json` | `25ad8d2570d81a893da4dafe5f101af51febc96fd1a1703fa19c029f10580ca3` |
 
 `ml_dsa_vectors.json` carries a `wrong_context` set, all signed by the vector
 key over the right bytes but with another format's context string or an
