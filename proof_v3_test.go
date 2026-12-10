@@ -117,6 +117,11 @@ func TestOfflineProofV3_ArgumentRules(t *testing.T) {
 	if _, err := VerifyOfflineProofV3(valid, keys, f.expectation(), 0, clock); err == nil {
 		t.Error("maxAge 0 accepted: it must be an explicit choice")
 	}
+	for _, negative := range []time.Duration{-2, -time.Second, -24 * time.Hour, ProofMaxAgeUnlimited - 1} {
+		if _, err := VerifyOfflineProofV3(valid, keys, f.expectation(), negative, clock); err == nil {
+			t.Errorf("maxAge %v accepted: only ProofMaxAgeUnlimited may disable the age check", negative)
+		}
+	}
 	if _, err := VerifyOfflineProofV3(valid, keys, f.expectation(), ProofMaxAgeUnlimited, WithClock(func() int64 { return proofVectorCreated + 400*86400 })); err != nil {
 		t.Errorf("ProofMaxAgeUnlimited rejected an old proof: %v", err)
 	}
@@ -151,6 +156,29 @@ func TestOfflineProofV3_Mismatches(t *testing.T) {
 			_, err := VerifyOfflineProofV3(valid, keys, expect, 24*time.Hour, clock)
 			requireIs(t, err, tt.want)
 		})
+	}
+}
+
+// TestOfflineProofV3_DatasetThatCannotBeNormalizedNeverMatches: a dataset
+// json cannot represent must fail the comparison, not compare equal.
+func TestOfflineProofV3_DatasetThatCannotBeNormalizedNeverMatches(t *testing.T) {
+	f := loadProofVectors(t)
+	keys, _ := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	clock := WithClock(func() int64 { return proofVectorCreated + 3600 })
+	expect := f.expectation()
+	expect.Dataset = map[string]any{"nonce": make(chan int)}
+	_, err := VerifyOfflineProofV3(f.Cases[0].Proof, keys, expect, 24*time.Hour, clock)
+	requireIs(t, err, ErrProofMismatch)
+
+	bad := map[string]any{"x": func() {}}
+	if datasetsEqual(bad, bad) {
+		t.Fatal("two unnormalizable datasets compared equal")
+	}
+	if datasetsEqual(map[string]any{"n": 1}, bad) || datasetsEqual(bad, map[string]any{"n": 1}) {
+		t.Fatal("an unnormalizable side compared equal")
+	}
+	if !datasetsEqual(map[string]any{"n": 1}, map[string]any{"n": float64(1)}) {
+		t.Fatal("an int and the float64 it decodes to must still compare equal")
 	}
 }
 

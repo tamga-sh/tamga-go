@@ -477,10 +477,89 @@ func TestResponseSignature_EnvelopeIsParsedStrictly(t *testing.T) {
 			if out != nil {
 				t.Fatal("a malformed envelope returned a body")
 			}
-			if !errors.Is(err, ErrResponseSignatureInvalid) {
-				t.Fatalf("verify() error = %v, want ErrResponseSignatureInvalid", err)
-			}
+			wantStep(t, err, stepEnvelope)
 		})
+	}
+}
+
+// TestResponseSignature_StatusIsTheSignedOne signs a valid case for a 2xx
+// status other than 200, so a verifier that hard-codes 200 into the signature
+// base fails here, and checks that the status is bound in both directions.
+func TestResponseSignature_StatusIsTheSignedOne(t *testing.T) {
+	f := loadSignatureVectors(t)
+	keys, err := NewSigningKeySetFromPublicKeys(f.PublicKeyB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := f.Cases[0]
+	if base.Outcome.Verification != "OK" || base.Response.Status != http.StatusOK {
+		t.Fatalf("vector %s is not a valid 200 case", base.Name)
+	}
+	spec := envelopeSpec{priv: f.privateKey(t), kid: f.KID, context: ctxResponse, body: base.Response.Body, created: vectorCreated}
+
+	for _, status := range []int{http.StatusCreated, http.StatusNonAuthoritativeInfo} {
+		t.Run(fmt.Sprintf("signed %d", status), func(t *testing.T) {
+			v := base
+			v.Response.Status = status
+			envelope := spec.sign(t, v)
+
+			body, err := verifyVector(t, keys, v, envelope)
+			if err != nil || string(body) != base.Response.Body {
+				t.Fatalf("verify() = %q, %v; want the inner body", body, err)
+			}
+			v.Response.Envelope = envelope
+			if _, _, _, runErr := runVector(t, f, v); runErr != nil {
+				t.Fatalf("end to end: error = %v", runErr)
+			}
+
+			delivered := base
+			_, err = verifyVector(t, keys, delivered, envelope)
+			wantStep(t, err, stepSignature)
+		})
+	}
+	t.Run("signed 200, delivered as 201", func(t *testing.T) {
+		v := base
+		v.Response.Status = http.StatusCreated
+		_, err := verifyVector(t, keys, v, base.Response.Envelope)
+		wantStep(t, err, stepSignature)
+	})
+}
+
+// TestResponseSignature_RetiredKeyNeverVouchesForAVerdict: a reply is live
+// and signed by the active key, so a key the set holds only as retired (kept
+// there for pre-rotation files) is not tried, even when the reply names it
+// and its signature is genuine. A licence file signed by the same retired key
+// still verifies through the same set.
+func TestResponseSignature_RetiredKeyNeverVouchesForAVerdict(t *testing.T) {
+	f := loadSignatureVectors(t)
+	v := f.Cases[0]
+	retiredAt := "2026-01-01T00:00:00Z"
+	set := NewSigningKeySet([]SigningKey{
+		signingKeyResource(f.KID, mlDSA87Algorithm, f.PublicKeyB64, &retiredAt),
+	})
+	if set.Len() != 1 || !set.Keys()[0].IsRetired() {
+		t.Fatalf("set = %v, want the vector key, retired", set.KeyIDs())
+	}
+
+	_, err := verifyVector(t, set, v, v.Response.Envelope)
+	wantStep(t, err, stepSignature)
+
+	active := NewSigningKeySet([]SigningKey{signingKeyResource(f.KID, mlDSA87Algorithm, f.PublicKeyB64, nil)})
+	if _, activeErr := verifyVector(t, active, v, v.Response.Envelope); activeErr != nil {
+		t.Fatalf("the same key, active: %v", activeErr)
+	}
+
+	lic, err := ParseLicenseFile(loadSharedVectors(t).LicenceFile.Plain.Certificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lic.Now = at(vectorIssuedAt + 3600)
+	verified, err := lic.VerifyWithKeySet(set, "")
+	if err != nil {
+		t.Fatalf("a licence file signed by the retired key: %v", err)
+	}
+	if !verified.Key.IsRetired() {
+		t.Fatal("the licence file did not verify under the retired key")
 	}
 }
 

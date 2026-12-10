@@ -124,8 +124,8 @@ func TestContextBinding_GenuineFileOfTheOtherKindIsRejected(t *testing.T) {
 	}
 	for name, mf := range machineFiles {
 		t.Run(name+" to the licence-file parser", func(t *testing.T) {
-			if _, err := ParseLicenseFile(mf.pem); err == nil {
-				t.Fatal("ParseLicenseFile() accepted a MACHINE FILE label")
+			if _, err := ParseLicenseFile(mf.pem); !errors.Is(err, ErrCertificateLabel) {
+				t.Fatalf("ParseLicenseFile() error = %v, want ErrCertificateLabel", err)
 			}
 		})
 		t.Run(name+" relabelled as a licence file", func(t *testing.T) {
@@ -150,8 +150,8 @@ func TestContextBinding_GenuineFileOfTheOtherKindIsRejected(t *testing.T) {
 		"encrypted licence file": v.LicenceFile.Encrypted.Certificate,
 	} {
 		t.Run(name+" to the machine-file parser", func(t *testing.T) {
-			if _, err := ParseMachineFile(pem); err == nil {
-				t.Fatal("ParseMachineFile() accepted a LICENSE FILE label")
+			if _, err := ParseMachineFile(pem); !errors.Is(err, ErrCertificateLabel) {
+				t.Fatalf("ParseMachineFile() error = %v, want ErrCertificateLabel", err)
 			}
 		})
 		t.Run(name+" relabelled as a machine file", func(t *testing.T) {
@@ -172,8 +172,8 @@ func TestContextBinding_GenuineFileOfTheOtherKindIsRejected(t *testing.T) {
 	t.Run("pair verifier with the two files swapped", func(t *testing.T) {
 		_, err := VerifyLicenseAndMachine(v.MachineFile.Certificate, v.LicenceFile.Plain.Certificate, "", "fp", keys,
 			WithClock(func() int64 { return vectorIssuedAt + 3600 }))
-		if err == nil {
-			t.Fatal("VerifyLicenseAndMachine() accepted swapped files")
+		if !errors.Is(err, ErrCertificateLabel) || !strings.Contains(err.Error(), licenseFilePEMHeader) {
+			t.Fatalf("error = %v, want ErrCertificateLabel for the missing licence-file header", err)
 		}
 	})
 }

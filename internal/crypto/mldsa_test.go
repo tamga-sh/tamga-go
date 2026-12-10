@@ -132,6 +132,9 @@ func TestVerifyMLDSA87_BindsKeyMessageAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if verifyErr := mldsa.Verify(priv.PublicKey(), msg, emptyCtxSig, &mldsa.Options{}); verifyErr != nil {
+		t.Fatalf("mldsa.Verify rejects the empty-context signature by itself (%v); the guard case below would prove nothing", verifyErr)
+	}
 	k44, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
 		t.Fatal(err)
@@ -154,6 +157,9 @@ func TestVerifyMLDSA87_BindsKeyMessageAndContext(t *testing.T) {
 		{name: "proof context", pub: priv.PublicKey(), ctx: ContextOfflineProof, msg: msg, sig: sig},
 		{name: "response context", pub: priv.PublicKey(), ctx: ContextValidationResponse, msg: msg, sig: sig},
 		{name: "empty context refused", pub: priv.PublicKey(), ctx: "", msg: msg, sig: sig},
+		// A genuine empty-context signature checked with an empty context: only
+		// the guard in VerifyMLDSA87 rejects it, mldsa.Verify alone would not.
+		{name: "empty-context signature under an empty context", pub: priv.PublicKey(), ctx: "", msg: msg, sig: emptyCtxSig, want: false},
 		{name: "signed with empty context", pub: priv.PublicKey(), ctx: ContextLicenseFile, msg: msg, sig: emptyCtxSig},
 		{name: "nil key", pub: nil, ctx: ContextLicenseFile, msg: msg, sig: sig},
 		{name: "ML-DSA-44 key", pub: k44.PublicKey(), ctx: ContextLicenseFile, msg: msg, sig: sig},
