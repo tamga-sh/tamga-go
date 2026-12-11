@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.1](https://github.com/tamga-sh/tamga-go/compare/v1.7.0...v1.7.1) (2026-12-11)
+
+
+### Features
+
+* **testing:** add tamgatest, a test-only ML-DSA-87 signer and artefact builders ([#55](https://github.com/tamga-sh/tamga-go/issues/55)) ([6635187](https://github.com/tamga-sh/tamga-go/commit/66351879b15c04749f28f7f0cfef89b6595a4013))
+
 ## [1.7.0](https://github.com/tamga-sh/tamga-go/compare/v1.6.0...v1.7.0) (2026-12-10)
 
 
