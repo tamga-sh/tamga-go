@@ -826,6 +826,69 @@ fmt.Println("proof valid:", err == nil, payload != nil)
 Proofs of the earlier generations (`"v1x0."` and `"v2."`) are refused as malformed; there is no
 fallback verifier.
 
+## Testing your integration
+
+Every Tamga signature is ML-DSA-87 with a context string per format, so a test cannot sign its own
+fixture with a throwaway key of another type. The `tamgatest` package signs with a throwaway
+ML-DSA-87 key and builds the artefacts exactly as the server sends them: licence files and machine
+files (plain and encrypted), `v3.` offline proofs, signed validation responses and a signing-key
+set with a retired key. Whatever it builds passes the SDK's public verifiers, so your tests
+exercise your own licensing code against realistic input with no server.
+
+> **Test only.** `tamgatest` generates private keys and signs whatever it is asked to. Import it
+> from `_test.go` files or test helpers only. Never embed a test key (or its public half) in a
+> shipped build: a verifier that trusts it accepts every file anyone signs with it. Never use it
+> with real licence keys, fingerprints or customer data. It cannot import another private key.
+
+```go
+import (
+	tamga "github.com/tamga-sh/tamga-go"
+	"github.com/tamga-sh/tamga-go/tamgatest"
+)
+
+func TestActivationAcceptsAnEncryptedLicenseFile(t *testing.T) {
+	key, err := tamgatest.GenerateKey() // or tamgatest.KeyFromSeed(seed) for a reproducible key
+	if err != nil {
+		t.Fatal(err)
+	}
+	pem, err := key.EncryptedLicenseFile(tamgatest.LicenseSpec{
+		Key:          "MY-TEST-LICENSE-KEY",
+		Entitlements: []string{"export"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hand key.PublicKey() (or a set from tamgatest.KeySet) to the code under test
+	// in place of the public key compiled into your build.
+	file, err := tamga.ParseLicenseFile(pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Verify(key.PublicKey(), "MY-TEST-LICENSE-KEY"); err != nil {
+		t.Fatal(err)
+	}
+}
+```
+
+What it builds, all from the zero value of a spec (every field is overridable, and a raw-payload
+entry point signs any bytes you give it, for malformed-file tests):
+
+| Artefact | Builders |
+|---|---|
+| Licence file | `LicenseFile`, `EncryptedLicenseFile`, `SignLicenseFile`, `SignEncryptedLicenseFile`, payload via `LicenseSpec.Payload` |
+| Machine file | `MachineFile`, `EncryptedMachineFile`, `SignMachineFile`, `SignEncryptedMachineFile`, payload via `MachineSpec.Payload` |
+| Offline proof | `OfflineProof`, `SignOfflineProof`, `ProofSpec.Expectation` for the verifier |
+| Signed validation response | `SignedValidationResponse`, `SignedValidationResponseFor` (for an `httptest` handler), `ValidationReplyBody`, `NonceFromAcceptSignature` |
+| Key set | `KeySet(current, retired...)`, `Key.SigningKey` |
+
+Specs default to one consistent licence, machine and account (`tamgatest.Default*`), so a licence
+file, its machine file and a proof pair up under `VerifyLicenseAndMachine` and
+`VerifyOfflineProofV3` without setting any field. `Claims` sets the signed `iat`/`exp`, so an
+expired file is `Claims{ExpiresAt: time.Now().Add(-time.Hour)}`. For negative tests,
+`Key.SignWithRawContext` signs with any context string, to check that your code refuses a
+signature made for another format.
+
 ## Security notes
 
 Every claim below is implemented at the cited location.

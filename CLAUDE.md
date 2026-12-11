@@ -47,6 +47,8 @@ tamga-go/
 ├── proof.go                    # offline proof generation (the v3 verifier is proof_v3.go)
 ├── errors.go                   # JSON:API Error/ErrorResponse, APIError Is/As
 │
+├── tamgatest/                  # PUBLIC, test-only ML-DSA-87 signer + builders for .lic/.machine/proof/signed replies
+│                               # (never import from production code; the root package must not import it)
 ├── internal/crypto/            # not importable outside this module
 │   ├── mldsa.go, aesgcm.go                       # stdlib wrappers (mldsa.go: the only asymmetric verifier)
 │   └── hkdf.go                                   # golang.org/x/crypto/hkdf wrapper —
@@ -81,6 +83,11 @@ windows matrix (floor = the `go` directive, stable = newest stable Go, both unde
 `GOTOOLCHAIN=local`; `-race` only on the ubuntu leg) and gates on `go-test-coverage@v2
 -fail-under=80` reading `coverage.out` — a locally green `just check` does not guarantee CI is
 green if you've only run one Go version or skipped `-race`.
+
+**`tamgatest` is outside CI's test list.** CI runs `go test ./ ./internal/...`, so `tamgatest/`'s own
+unit tests only run under `go test ./...` (locally). Its round trips through the public verifiers live in
+the root package (`tamgatest_roundtrip_test.go`, package `tamga_test`) precisely so CI executes them;
+keep new end-to-end coverage there.
 
 **First-time setup**: `go mod download` — no external services, no Docker, no database. This SDK
 is a pure HTTP client library; it never talks to anything but the Tamga API it's configured

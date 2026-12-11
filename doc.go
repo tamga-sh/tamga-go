@@ -28,6 +28,14 @@
 // into your build (NewSigningKeySetFromPublicKeys), never against a key set
 // fetched at runtime.
 //
+// # Testing
+//
+// The tamgatest subpackage (github.com/tamga-sh/tamga-go/tamgatest) signs
+// licence files, machine files, offline proofs and validation responses with
+// a throwaway ML-DSA-87 key, for an application's own tests. It is test
+// only; see its package documentation and the README's "Testing your
+// integration" section.
+//
 // # Authentication
 //
 // Authentication is enforced server-side on every endpoint this package
