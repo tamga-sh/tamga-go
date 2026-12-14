@@ -136,8 +136,11 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 	}
 	at := payload.Data.Attributes
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
@@ -234,12 +237,32 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 		return nil, err
 	}
 	if sys-st.HighWater >= highWaterPersistSeconds {
-		st.HighWater = sys
-		if err := a.save(st, false); err != nil {
+		if err := a.raiseHighWater(sys); err != nil {
 			return nil, err
 		}
 	} else {
 		a.memoHW = max(a.memoHW, sys)
 	}
 	return verified, nil
+}
+
+// raiseHighWater stores a time mark of at least sys. It never writes back the
+// record VerifyInstalled loaded before its (slow) verification: under the
+// store's lock it loads the record afresh and changes nothing but the mark, so
+// a deactivation or renewal another activator stored meanwhile survives. The
+// caller holds a.mu.
+func (a *OfflineActivator) raiseHighWater(sys int64) error {
+	if locker, ok := a.state.(StateLocker); ok {
+		unlock, err := locker.LockState()
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	fresh, _, err := a.load()
+	if err != nil {
+		return err
+	}
+	fresh.HighWater = max(fresh.HighWater, sys)
+	return a.save(fresh, false)
 }

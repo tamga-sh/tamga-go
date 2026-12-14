@@ -310,8 +310,11 @@ func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 // DiscardPending drops the waiting activation or renewal request, so that the
 // next CreateRequest makes a new one. It does nothing when none is waiting.
 func (a *OfflineActivator) DiscardPending() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return err
@@ -352,8 +355,11 @@ const receiptRemintAge = 7 * 24 * 3600
 // OFFLINE_REQUEST_EXPIRED to a request older than 30 days and an expired
 // receipt would leave its seat taken.
 func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
@@ -411,8 +417,11 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, e
 // Call it once that receipt has reached the server (the page confirmed the seat
 // is free). It does nothing when there is no such receipt.
 func (a *OfflineActivator) ClearDeactivationReceipt(jti string) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return err
@@ -466,8 +475,11 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 	if kind != OfflineActivate && kind != OfflineRenew {
 		return nil, offlineConfigErr("CreateRequest builds activate and renew requests; use CreateDeactivationReceipt for deactivate")
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		if kind != OfflineActivate || !errors.Is(err, ErrStateTampered) {
@@ -523,8 +535,11 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 // receipt either it is ErrStateMissing. A renewal still pending is dropped,
 // since nothing is left to renew.
 func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	unlock, err := a.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
@@ -562,4 +577,24 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 		return nil, err
 	}
 	return req, nil
+}
+
+// begin takes the activator's mutex and, when the store can lock, the store's
+// lock, held until the returned function runs: every read-modify-write of the
+// record happens under it so another activator's update is never lost.
+func (a *OfflineActivator) begin() (func(), error) {
+	a.mu.Lock()
+	locker, ok := a.state.(StateLocker)
+	if !ok {
+		return a.mu.Unlock, nil
+	}
+	unlock, err := locker.LockState()
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		a.mu.Unlock()
+	}, nil
 }

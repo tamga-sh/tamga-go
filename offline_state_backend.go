@@ -26,8 +26,9 @@ const offlineStateFileName = "offline-state.bin"
 // that the user cannot copy or restore from a backup closes the "restore an
 // older state file" gap that a plain file leaves open.
 //
-// Calls on one OfflineActivator are serialised, but two processes (or two
-// activators) sharing one store are not coordinated.
+// Calls on one OfflineActivator are serialised. Two processes (or two
+// activators) sharing one store are coordinated only if the backend also
+// implements StateLocker, which FileStateBackend and MemoryStateBackend do.
 type StateBackend interface {
 	// Load returns the stored record. found is false, with a nil error, when
 	// nothing has been stored yet.
@@ -43,6 +44,7 @@ type StateBackend interface {
 type MemoryStateBackend struct {
 	data  []byte
 	mu    sync.Mutex
+	lock  sync.Mutex // LockState
 	found bool
 }
 

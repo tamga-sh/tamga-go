@@ -924,8 +924,12 @@ a new activation request replaces; a directory, pipe, socket or device there is 
 it yourself. It refuses a symlink, a directory, a named pipe or any other non-regular file, and an oversize (over
 2 MiB) one, judged on the opened handle; a file replaced by another process's write is not damage. To keep it somewhere else, for
 example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
-and set `OfflineConfig.State`. Calls inside one process are serialised; two processes sharing one
-store are not coordinated.
+and set `OfflineConfig.State`. Calls inside one process are serialised. Every write is a
+read-modify-write under an exclusive lock when the backend implements the optional `StateLocker`
+(`FileStateBackend` locks a `.offline-state.lock` file next to the record with flock or `LockFileEx`;
+`MemoryStateBackend` uses a mutex), so two processes or activators sharing one store never overwrite
+each other's update; `VerifyInstalled` only raises the stored time mark, on a freshly loaded record. A
+custom backend without `StateLocker` is only as safe as one activator at a time.
 
 **Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, a few
 milliseconds, depending on the hardware (three ML-DSA-87 verifications and two AES-GCM decryptions;

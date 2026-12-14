@@ -77,7 +77,12 @@ func TestFileStateBackend_StoreReplacesASymlinkButRefusesAPipe(t *testing.T) {
 	if got, found, err := fb.Load(); err != nil || !found || string(got) != "fresh" {
 		t.Fatalf("Load after the replacement = %q, %v, %v", got, found, err)
 	}
-	if victim, _ := os.ReadFile(elsewhere); string(victim) != "untouched" {
+	victimRoot, rerr := os.OpenRoot(filepath.Dir(elsewhere))
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	defer func() { _ = victimRoot.Close() }()
+	if victim, _ := victimRoot.ReadFile("victim"); string(victim) != "untouched" {
 		t.Fatalf("Store followed the link and wrote through it: %q", victim)
 	}
 
