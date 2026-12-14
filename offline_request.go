@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -314,9 +315,14 @@ func isCanonicalUUID(s string) bool {
 	return true
 }
 
+// offlineRandom is the randomness of the nonces, the state record and the temp
+// file names. A variable so a test can make it fail; crypto/rand's own Read
+// never reports an error on current Go, but the callers must not depend on that.
+var offlineRandom io.Reader = rand.Reader
+
 func newOfflineNonce() (string, error) {
 	raw := make([]byte, offlineNonceBytes)
-	if _, err := rand.Read(raw); err != nil {
+	if _, err := io.ReadFull(offlineRandom, raw); err != nil {
 		return "", fmt.Errorf("tamga: offline request nonce: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(raw), nil

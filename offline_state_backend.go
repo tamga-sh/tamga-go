@@ -1,7 +1,6 @@
 package tamga
 
 import (
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -97,6 +96,9 @@ type FileStateBackend struct {
 	// syncDir flushes the directory after the rename; nil means syncDirectory.
 	// A field so a test can make it fail.
 	syncDir func(*os.Root) error
+	// rename moves the temp file over the record; nil means os.Root.Rename. A
+	// field so a test can make it fail.
+	rename func(root *os.Root, from, to string) error
 	// afterLstat runs between Load's Lstat and its open; a test swaps the file there.
 	afterLstat func()
 	dir        string
@@ -190,7 +192,11 @@ func (f *FileStateBackend) Store(data []byte) error {
 	if err != nil {
 		return err
 	}
-	err = retryRename(func() error { return root.Rename(tmpName, offlineStateFileName) }, runtime.GOOS, time.Sleep)
+	rename := f.rename
+	if rename == nil {
+		rename = (*os.Root).Rename
+	}
+	err = retryRename(func() error { return rename(root, tmpName, offlineStateFileName) }, runtime.GOOS, time.Sleep)
 	if err != nil {
 		_ = root.Remove(tmpName)
 		return fmt.Errorf("tamga: write offline state: %w", err)
@@ -206,7 +212,7 @@ func (f *FileStateBackend) Store(data []byte) error {
 // writeTemp writes data to a new 0600 temp file in root and syncs it.
 func writeTemp(root *os.Root, data []byte) (name string, err error) {
 	var suffix [8]byte
-	if _, err = rand.Read(suffix[:]); err != nil {
+	if _, err = io.ReadFull(offlineRandom, suffix[:]); err != nil {
 		return "", fmt.Errorf("tamga: write offline state: %w", err)
 	}
 	name = tempFilePrefix + hex.EncodeToString(suffix[:]) + tempFileSuffix

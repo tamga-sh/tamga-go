@@ -2,7 +2,6 @@ package tamga
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,7 +132,7 @@ func (z offlineStateSealer) sealBytes(plain []byte) ([]byte, error) {
 		return nil, err
 	}
 	nonce := make([]byte, offlineStateNonceSize)
-	if _, randErr := rand.Read(nonce); randErr != nil {
+	if _, randErr := io.ReadFull(offlineRandom, nonce); randErr != nil {
 		return nil, fmt.Errorf("tamga: offline state nonce: %w", randErr)
 	}
 	sealed, err := internalcrypto.SealAESGCMWithAAD(key, nonce, plain, []byte(offlineStateAAD))
