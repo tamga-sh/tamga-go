@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -123,17 +124,55 @@ func (f offlineRequestFields) validate() error {
 	if raw, err := base64.RawURLEncoding.DecodeString(f.nonce); err != nil || len(raw) != offlineNonceBytes {
 		return offlineConfigErr("the nonce must be 32 bytes, base64url without padding")
 	}
+	return f.validateText()
+}
+
+// validateText applies the server's rules for the free-text members: valid
+// UTF-8, no control, format, line-separator or paragraph-separator character
+// (which also rules out bidi overrides and zero-width characters), and not
+// whitespace only. The fingerprint is deliberately not here: it has only its
+// length rule, the same as in online activation.
+func (f offlineRequestFields) validateText() error {
 	if n := len(f.sdk); n < 1 || n > maxOfflineSDKBytes {
 		return offlineConfigErr("the sdk string must be 1 to %d bytes", maxOfflineSDKBytes)
+	}
+	name, version, ok := strings.Cut(f.sdk, "/")
+	if !ok || name == "" || version == "" {
+		return offlineConfigErr("the sdk string must be <name>/<version>")
 	}
 	m := f.machine
 	if m.Cores < 0 || m.Memory < 0 || m.Disk < 0 {
 		return offlineConfigErr("machine cores, memory and disk cannot be negative")
 	}
-	for _, s := range []string{m.Name, m.Hostname, m.Platform} {
-		if !utf8.ValidString(s) {
-			return offlineConfigErr("machine strings must be valid UTF-8")
+	for _, e := range []struct{ name, value string }{
+		{"machine.name", m.Name}, {"machine.hostname", m.Hostname},
+		{"machine.platform", m.Platform}, {"sdk", f.sdk},
+	} {
+		if err := checkRequestText(e.name, e.value); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// checkRequestText rejects an unusable free-text member; "" is the way to leave
+// a machine member out and is fine.
+func checkRequestText(name, s string) error {
+	if s == "" {
+		return nil
+	}
+	if !utf8.ValidString(s) {
+		return offlineConfigErr("%s must be valid UTF-8", name)
+	}
+	blank := true
+	for _, r := range s {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return offlineConfigErr("%s must not contain control, format or separator characters", name)
+		}
+		blank = blank && unicode.IsSpace(r)
+	}
+	if blank {
+		return offlineConfigErr("%s must not be whitespace only", name)
 	}
 	return nil
 }

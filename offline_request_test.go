@@ -74,20 +74,22 @@ func TestEncodeOfflineRequest_OptionalMembers(t *testing.T) {
 
 func TestEncodeOfflineRequest_StringEscapingMatchesSerde(t *testing.T) {
 	f := goodFields()
-	f.machine = OfflineMachineInfo{Name: "a\"b\\c\n\t\r\b\f\x01<>&\u2028\u2029é\x7f"}
+	// The fingerprint is the one member with no character rule, so it carries
+	// every character the escaper has to handle.
+	f.fingerprint = "a\"b\\c\n\t\r\b\f\x01<>&\u2028\u2029é\x7f"
 	got, err := f.encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `"name":"a\"b\\c\n\t\r\b\f\u0001<>&` + "\u2028\u2029é\x7f" + `"`
+	want := `"fingerprint":"a\"b\\c\n\t\r\b\f\u0001<>&` + "\u2028\u2029é\x7f" + `"`
 	if !strings.Contains(string(got), want) {
 		t.Fatalf("got %s, want it to contain %s", got, want)
 	}
 	var back struct {
-		Machine struct{ Name string } `json:"machine"`
+		Fingerprint string `json:"fingerprint"`
 	}
-	if err := json.Unmarshal(got, &back); err != nil || back.Machine.Name != f.machine.Name {
-		t.Fatalf("round trip = %q, %v", back.Machine.Name, err)
+	if err := json.Unmarshal(got, &back); err != nil || back.Fingerprint != f.fingerprint {
+		t.Fatalf("round trip = %q, %v", back.Fingerprint, err)
 	}
 }
 
@@ -213,5 +215,58 @@ func TestOfflineRequestValidate_NamesTheSameIDEveryTime(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "account_id") {
 			t.Fatalf("run %d: err = %v, want it to name account_id first", i, err)
 		}
+	}
+}
+
+func TestEncodeOfflineRequest_TextMemberRules(t *testing.T) {
+	bad := map[string]string{
+		"control":             "a\x01b",
+		"newline":             "a\nb",
+		"tab":                 "a\tb",
+		"DEL":                 "a\x7fb",
+		"bidi override":       "a\u202eb",
+		"zero width space":    "a\u200bb",
+		"BOM":                 "\ufeffa",
+		"line separator":      "a\u2028b",
+		"paragraph separator": "a\u2029b",
+		"whitespace only":     "   ",
+		"unicode space only":  "\u00a0\u3000",
+		"invalid UTF-8":       "\xff",
+	}
+	members := map[string]func(*offlineRequestFields, string){
+		"name":     func(f *offlineRequestFields, v string) { f.machine.Name = v },
+		"hostname": func(f *offlineRequestFields, v string) { f.machine.Hostname = v },
+		"platform": func(f *offlineRequestFields, v string) { f.machine.Platform = v },
+	}
+	for mname, set := range members {
+		for bname, v := range bad {
+			f := goodFields()
+			set(&f, v)
+			if _, err := f.encode(); !errors.Is(err, ErrOfflineConfig) {
+				t.Errorf("machine.%s with %s: err = %v, want ErrOfflineConfig", mname, bname, err)
+			}
+		}
+		f := goodFields()
+		set(&f, "Büro-PC 01 \u00e9\u4e2d")
+		if _, err := f.encode(); err != nil {
+			t.Errorf("machine.%s with ordinary Unicode refused: %v", mname, err)
+		}
+	}
+	for _, sdk := range []string{"tamga-go", "/1.0", "tamga-go/", "", "tamga go/1\n", "tamga-go/1\u200b"} {
+		f := goodFields()
+		f.sdk = sdk
+		if _, err := f.encode(); !errors.Is(err, ErrOfflineConfig) {
+			t.Errorf("sdk %q: err = %v", sdk, err)
+		}
+	}
+	// The fingerprint has only its length rule.
+	f := goodFields()
+	f.fingerprint = strings.Repeat("\u200b", 80) // 240 bytes
+	if _, err := f.encode(); err != nil {
+		t.Errorf("a fingerprint with format characters must pass: %v", err)
+	}
+	f.fingerprint = strings.Repeat("a", 256)
+	if _, err := f.encode(); !errors.Is(err, ErrOfflineConfig) {
+		t.Errorf("a 256-byte fingerprint: %v", err)
 	}
 }
