@@ -92,7 +92,9 @@ func TestOffline_CreateRequestRules(t *testing.T) {
 	}
 	_, err := h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
 	wantErr(t, err, tamga.ErrStateMissing)
-	_, err = h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Name: strings.Repeat("x", 2000)})
+	_, err = h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{
+		Name: strings.Repeat("x", 255), Hostname: strings.Repeat("x", 255), Platform: strings.Repeat("x", 255),
+	})
 	wantErr(t, err, tamga.ErrOfflineRequestTooLarge)
 	if st, _ := h.act.Status(); st.State != tamga.OfflineNone {
 		t.Fatalf("a refused request left state %+v", st)

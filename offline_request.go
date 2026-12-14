@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -36,6 +37,9 @@ const (
 	offlineNonceBytes      = 32
 	maxOfflineFingerprint  = 255
 	maxOfflineSDKBytes     = 64
+	maxOfflineLabelBytes   = 64  // fingerprint_meta.scheme and .source
+	maxOfflineMachineBytes = 255 // machine.name, .hostname and .platform
+	maxOfflineCores        = math.MaxInt32
 	offlineRequestVersion  = 1
 )
 
@@ -116,10 +120,13 @@ func (f offlineRequestFields) validate() error {
 			return offlineConfigErr("%s must be a lower-case canonical UUID", e.name)
 		}
 	}
-	if n := len(f.fingerprint); n < 1 || n > maxOfflineFingerprint || !utf8.ValidString(f.fingerprint) {
-		return offlineConfigErr("the fingerprint must be 1 to %d bytes of UTF-8", maxOfflineFingerprint)
+	// U+0000 is refused because the server cannot store it (a Postgres text
+	// column), which would surface as a 500 when the request is imported.
+	if n := len(f.fingerprint); n < 1 || n > maxOfflineFingerprint || !utf8.ValidString(f.fingerprint) ||
+		strings.ContainsRune(f.fingerprint, 0) {
+		return offlineConfigErr("the fingerprint must be 1 to %d bytes of UTF-8 without U+0000", maxOfflineFingerprint)
 	}
-	if f.scheme == "" || !utf8.ValidString(f.scheme) || !utf8.ValidString(f.source) {
+	if f.scheme == "" {
 		return offlineConfigErr("the fingerprint provenance is not usable")
 	}
 	if raw, err := base64.RawURLEncoding.DecodeString(f.nonce); err != nil || len(raw) != offlineNonceBytes {
@@ -128,11 +135,13 @@ func (f offlineRequestFields) validate() error {
 	return f.validateText()
 }
 
-// validateText applies the server's rules for the free-text members: valid
-// UTF-8, no control, format, line-separator or paragraph-separator character
-// (which also rules out bidi overrides and zero-width characters), and not
-// whitespace only. The fingerprint is deliberately not here: it has only its
-// length rule, the same as in online activation.
+// validateText applies the server's rules for the free-text members: at most
+// 64 bytes for the fingerprint labels and the sdk string and 255 for the
+// machine members, valid UTF-8, no control, format, line-separator or
+// paragraph-separator character (which also rules out bidi overrides and
+// zero-width characters), and not whitespace only. The fingerprint is
+// deliberately not here: it has only its length rule and no U+0000, the same
+// as in online activation.
 func (f offlineRequestFields) validateText() error {
 	if n := len(f.sdk); n < 1 || n > maxOfflineSDKBytes {
 		return offlineConfigErr("the sdk string must be 1 to %d bytes", maxOfflineSDKBytes)
@@ -145,11 +154,21 @@ func (f offlineRequestFields) validateText() error {
 	if m.Cores < 0 || m.Memory < 0 || m.Disk < 0 {
 		return offlineConfigErr("machine cores, memory and disk cannot be negative")
 	}
-	for _, e := range []struct{ name, value string }{
-		{"machine.name", m.Name}, {"machine.hostname", m.Hostname},
-		{"machine.platform", m.Platform}, {"sdk", f.sdk},
+	if int64(m.Cores) > maxOfflineCores {
+		return offlineConfigErr("machine cores cannot exceed %d", maxOfflineCores)
+	}
+	for _, e := range []struct {
+		name, value string
+		max         int
+	}{
+		{"fingerprint_meta.scheme", f.scheme, maxOfflineLabelBytes},
+		{"fingerprint_meta.source", f.source, maxOfflineLabelBytes},
+		{"machine.name", m.Name, maxOfflineMachineBytes},
+		{"machine.hostname", m.Hostname, maxOfflineMachineBytes},
+		{"machine.platform", m.Platform, maxOfflineMachineBytes},
+		{"sdk", f.sdk, maxOfflineSDKBytes},
 	} {
-		if err := checkRequestText(e.name, e.value); err != nil {
+		if err := checkRequestText(e.name, e.value, e.max); err != nil {
 			return err
 		}
 	}
@@ -157,10 +176,13 @@ func (f offlineRequestFields) validateText() error {
 }
 
 // checkRequestText rejects an unusable free-text member; "" is the way to leave
-// a machine member out and is fine.
-func checkRequestText(name, s string) error {
+// an optional member out and is fine.
+func checkRequestText(name, s string, maxBytes int) error {
 	if s == "" {
 		return nil
+	}
+	if len(s) > maxBytes {
+		return offlineConfigErr("%s must be at most %d bytes", name, maxBytes)
 	}
 	if !utf8.ValidString(s) {
 		return offlineConfigErr("%s must be valid UTF-8", name)
