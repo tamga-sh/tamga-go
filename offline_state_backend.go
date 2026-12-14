@@ -1,13 +1,19 @@
 package tamga
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 const offlineStateFileName = "offline-state.bin"
@@ -59,13 +65,36 @@ func (m *MemoryStateBackend) Store(data []byte) error {
 	return nil
 }
 
+// maxOfflineStateFileBytes caps what Load reads: a sealed record is a few KB, so
+// anything larger is not one, and an unbounded read of a file an attacker can
+// replace would be a memory bomb.
+const maxOfflineStateFileBytes = 2 << 20
+
+const (
+	// staleTempAge is how old a leftover temp file of this backend must be
+	// before Store removes it, so a write in flight in another process is safe.
+	staleTempAge = time.Minute
+	// renameAttempts and renameRetryDelay bound the retry of a rename that
+	// Windows refuses while a virus scanner or indexer holds the target.
+	renameAttempts   = 5
+	renameRetryDelay = 50 * time.Millisecond
+
+	tempFilePrefix = ".state-"
+	tempFileSuffix = ".tmp"
+)
+
 // FileStateBackend keeps the record in one file in a directory it owns. A
 // write goes to a temporary file in the same directory, is synced, and is
 // renamed over the record, so an interrupted write leaves the previous record
-// intact (a leftover temporary file is ignored). The file mode is 0600 and a
-// directory it creates is 0700 (Unix; Windows applies the directory's ACL).
+// intact; leftover temporary files of an interrupted write are removed by the
+// next Store. The file mode is 0600 and a directory it creates is 0700 (Unix;
+// Windows applies the directory's ACL). Reads refuse a symbolic link, a file
+// that is not regular and anything over 2 MiB.
 type FileStateBackend struct {
-	dir string
+	// syncDir flushes the directory after the rename; nil means syncDirectory.
+	// A field so a test can make it fail.
+	syncDir func(*os.Root) error
+	dir     string
 }
 
 // NewFileStateBackend returns a backend that stores its record in dir. It
@@ -77,8 +106,6 @@ func NewFileStateBackend(dir string) (*FileStateBackend, error) {
 	return &FileStateBackend{dir: dir}, nil
 }
 
-func (f *FileStateBackend) path() string { return filepath.Join(f.dir, offlineStateFileName) }
-
 // Load implements StateBackend.
 func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	root, err := os.OpenRoot(f.dir)
@@ -89,74 +116,149 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	data, err := root.ReadFile(offlineStateFileName)
+	info, err := root.Lstat(offlineStateFileName)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: the state file is not a regular file", ErrStateTampered)
+	}
+	file, err := root.Open(offlineStateFileName)
+	if err != nil {
+		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, maxOfflineStateFileBytes+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
+	}
+	if len(data) > maxOfflineStateFileBytes {
+		return nil, false, fmt.Errorf("%w: the state file is larger than %d bytes", ErrStateTampered, maxOfflineStateFileBytes)
+	}
 	return data, true, nil
 }
 
-// Store implements StateBackend.
-func (f *FileStateBackend) Store(data []byte) (err error) {
-	if err = os.MkdirAll(f.dir, 0o700); err != nil {
+// Store implements StateBackend. Once the rename has landed the record is
+// stored: the directory sync after it is best effort and its failure is not an
+// error, because reporting a write that did happen as failed would make the
+// caller retry or roll back something that is already durable on every
+// journalling filesystem.
+func (f *FileStateBackend) Store(data []byte) error {
+	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		return fmt.Errorf("tamga: offline state directory: %w", err)
 	}
-	tmp, err := os.CreateTemp(f.dir, ".state-*.tmp")
+	root, err := os.OpenRoot(f.dir)
 	if err != nil {
 		return fmt.Errorf("tamga: write offline state: %w", err)
 	}
-	tmpName := tmp.Name()
+	defer func() { _ = root.Close() }()
+	sweepStaleTemps(root, time.Now())
+	tmpName, err := writeTemp(root, data)
+	if err != nil {
+		return err
+	}
+	err = retryRename(func() error { return root.Rename(tmpName, offlineStateFileName) }, runtime.GOOS, time.Sleep)
+	if err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("tamga: write offline state: %w", err)
+	}
+	sync := f.syncDir
+	if sync == nil {
+		sync = syncDirectory
+	}
+	_ = sync(root) // best effort by contract, see above
+	return nil
+}
+
+// writeTemp writes data to a new 0600 temp file in root and syncs it.
+func writeTemp(root *os.Root, data []byte) (name string, err error) {
+	var suffix [8]byte
+	if _, err = rand.Read(suffix[:]); err != nil {
+		return "", fmt.Errorf("tamga: write offline state: %w", err)
+	}
+	name = tempFilePrefix + hex.EncodeToString(suffix[:]) + tempFileSuffix
+	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return "", fmt.Errorf("tamga: write offline state: %w", err)
+	}
 	defer func() {
 		if err != nil {
 			_ = tmp.Close()
-			_ = os.Remove(tmpName)
+			_ = root.Remove(name)
 		}
 	}()
-	// os.CreateTemp already creates the file 0600 on Unix; Chmod is not
-	// supported on Windows, where the directory ACL applies instead.
-	if runtime.GOOS != "windows" {
-		if err = tmp.Chmod(0o600); err != nil {
-			return fmt.Errorf("tamga: write offline state: %w", err)
-		}
-	}
 	if _, err = tmp.Write(data); err != nil {
-		return fmt.Errorf("tamga: write offline state: %w", err)
+		return "", fmt.Errorf("tamga: write offline state: %w", err)
 	}
 	if err = tmp.Sync(); err != nil {
-		return fmt.Errorf("tamga: write offline state: %w", err)
+		return "", fmt.Errorf("tamga: write offline state: %w", err)
 	}
 	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("tamga: write offline state: %w", err)
+		return "", fmt.Errorf("tamga: write offline state: %w", err)
 	}
-	if err = os.Rename(tmpName, f.path()); err != nil {
-		return fmt.Errorf("tamga: write offline state: %w", err)
-	}
-	return syncDir(f.dir)
+	return name, nil
 }
 
-// syncDir flushes the rename itself on systems where a directory can be
-// opened and synced; Windows cannot, and NTFS journals the rename.
-func syncDir(dir string) error {
+// sweepStaleTemps removes this backend's temp files that a crashed write left
+// behind. Failures are ignored: a leftover is clutter, never a wrong record.
+func sweepStaleTemps(root *os.Root, now time.Time) {
+	entries, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, tempFilePrefix) || !strings.HasSuffix(name, tempFileSuffix) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) < staleTempAge {
+			continue
+		}
+		_ = root.Remove(name)
+	}
+}
+
+// retryRename runs rename, retrying a transient Windows failure up to
+// renameAttempts times; other errors, and every error elsewhere, are final.
+func retryRename(rename func() error, goos string, sleep func(time.Duration)) error {
+	var err error
+	for attempt := 0; attempt < renameAttempts; attempt++ {
+		if err = rename(); err == nil || !isTransientRenameError(goos, err) {
+			return err
+		}
+		if attempt < renameAttempts-1 {
+			sleep(renameRetryDelay)
+		}
+	}
+	return err
+}
+
+// Windows error codes that mean another process briefly holds the file.
+const (
+	winErrAccessDenied     syscall.Errno = 5
+	winErrSharingViolation syscall.Errno = 32
+)
+
+func isTransientRenameError(goos string, err error) bool {
+	return goos == "windows" && (errors.Is(err, winErrAccessDenied) || errors.Is(err, winErrSharingViolation))
+}
+
+// syncDirectory flushes the rename itself where a directory can be opened and
+// synced; Windows cannot, and NTFS journals the rename.
+func syncDirectory(root *os.Root) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return fmt.Errorf("tamga: sync offline state directory: %w", err)
-	}
-	defer func() { _ = root.Close() }()
 	d, err := root.Open(".")
 	if err != nil {
-		return fmt.Errorf("tamga: sync offline state directory: %w", err)
+		return err
 	}
 	defer func() { _ = d.Close() }()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("tamga: sync offline state directory: %w", err)
-	}
-	return nil
+	return d.Sync()
 }
 
 // DefaultOfflineStateDir is where FileStateBackend keeps the record when the

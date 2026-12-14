@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func testSealer() offlineStateSealer {
@@ -292,5 +294,146 @@ func TestFileStateBackend_DirectoryIsCreatedLazilyByStore(t *testing.T) {
 	}
 	if got, found, _ := fb.Load(); !found || string(got) != "a" {
 		t.Fatalf("load = %q %v", got, found)
+	}
+}
+
+func TestFileStateBackend_DirectoryIs0700AndFile0600(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are not meaningful on Windows")
+	}
+	dir := filepath.Join(t.TempDir(), "state")
+	fb, _ := NewFileStateBackend(dir)
+	if err := fb.Store([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	di, _ := os.Stat(dir)
+	fi, _ := os.Stat(filepath.Join(dir, offlineStateFileName))
+	if di.Mode().Perm() != 0o700 || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("modes = %v / %v, want 0700 / 0600", di.Mode().Perm(), fi.Mode().Perm())
+	}
+}
+
+func TestFileStateBackend_StoreSweepsOldLeftoversButNotFreshOnesOrStrangers(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, ".state-dead.tmp")
+	fresh := filepath.Join(dir, ".state-live.tmp")
+	stranger := filepath.Join(dir, "notes.tmp")
+	for _, f := range []string{old, fresh, stranger} {
+		if err := os.WriteFile(f, []byte("junk"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := NewFileStateBackend(dir)
+	if err := fb.Store([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(old); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a stale leftover survived: %v", err)
+	}
+	for _, f := range []string{fresh, stranger} {
+		if _, err := os.Stat(f); err != nil {
+			t.Fatalf("%s must be left alone: %v", f, err)
+		}
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".state-") && e.Name() != ".state-live.tmp" {
+			t.Fatalf("Store left its own temp file behind: %s", e.Name())
+		}
+	}
+}
+
+func TestFileStateBackend_LoadRefusesOversizeSymlinkAndNonRegular(t *testing.T) {
+	big := t.TempDir()
+	if err := os.WriteFile(filepath.Join(big, offlineStateFileName), make([]byte, maxOfflineStateFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := NewFileStateBackend(big)
+	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("oversize: %v", err)
+	}
+	exact := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exact, offlineStateFileName), make([]byte, maxOfflineStateFileBytes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ = NewFileStateBackend(exact)
+	if _, found, err := fb.Load(); err != nil || !found {
+		t.Fatalf("a file exactly at the cap must load: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	link := t.TempDir()
+	target := filepath.Join(t.TempDir(), "real")
+	if err := os.WriteFile(target, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(link, offlineStateFileName)); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ = NewFileStateBackend(link)
+	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("a symlinked state file was followed: %v", err)
+	}
+	dirAsFile := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dirAsFile, offlineStateFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ = NewFileStateBackend(dirAsFile)
+	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("a directory in place of the state file: %v", err)
+	}
+}
+
+func TestFileStateBackend_StoreSucceedsWhenOnlyTheDirectorySyncFails(t *testing.T) {
+	fb, _ := NewFileStateBackend(t.TempDir())
+	fb.syncDir = func(*os.Root) error { return errors.New("fsync on a directory: not supported") }
+	if err := fb.Store([]byte("x")); err != nil {
+		t.Fatalf("a rename that landed was reported as a failed write: %v", err)
+	}
+	if got, found, _ := fb.Load(); !found || string(got) != "x" {
+		t.Fatalf("load = %q, %v", got, found)
+	}
+}
+
+func TestRetryRename(t *testing.T) {
+	denied := &os.LinkError{Op: "rename", Err: syscall.Errno(5)}
+	for _, tc := range []struct {
+		err       error
+		name      string
+		goos      string
+		failures  int
+		wantCalls int
+		wantErr   bool
+	}{
+		{denied, "windows transient then ok", "windows", 2, 3, false},
+		{&os.LinkError{Op: "rename", Err: syscall.Errno(32)}, "windows sharing violation", "windows", 1, 2, false},
+		{denied, "windows gives up after five", "windows", 99, 5, true},
+		{denied, "linux never retries", "linux", 99, 1, true},
+		{errors.New("disk full"), "windows other error is final", "windows", 99, 1, true},
+	} {
+		calls, sleeps := 0, 0
+		err := retryRename(func() error {
+			calls++
+			if calls <= tc.failures {
+				return tc.err
+			}
+			return nil
+		}, tc.goos, func(d time.Duration) {
+			sleeps++
+			if d != 50*time.Millisecond {
+				t.Errorf("%s: delay %v", tc.name, d)
+			}
+		})
+		if calls != tc.wantCalls || (err != nil) != tc.wantErr {
+			t.Errorf("%s: calls=%d err=%v, want calls=%d err=%v", tc.name, calls, err, tc.wantCalls, tc.wantErr)
+		}
+		if tc.wantErr && tc.goos == "windows" && tc.wantCalls == 5 && sleeps != 4 {
+			t.Errorf("%s: slept %d times", tc.name, sleeps)
+		}
 	}
 }
