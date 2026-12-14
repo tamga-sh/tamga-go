@@ -231,3 +231,40 @@ func TestOffline_RaiseHighWaterDoesNotReapplyAStaleMemo(t *testing.T) {
 		t.Fatalf("stored mark = %d, want %d: the stale memo %d was written back", int64(stored), t0+450, t0+500)
 	}
 }
+
+// A34b: a renewal another activator stored between the read and the re-load is
+// a valid newer bundle: the call verifies it and reports it, never STATE_MISSING.
+func TestOffline_VerifyInstalledReportsABundleRenewedMeanwhile(t *testing.T) {
+	hb := &hookBackend{}
+	h := newHarness(t, func(c *tamga.OfflineConfig) { c.State = hb })
+	old := h.install()
+	second := h.other()
+	h.now.Store(t0 + 120)
+
+	var renewed *tamga.VerifiedOffline
+	var once sync.Once
+	first := hb.loads.Load() + 1
+	hb.setAfterLoad(func(n int32) {
+		if n != first {
+			return
+		}
+		once.Do(func() {
+			req, err := second.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
+			if err != nil {
+				t.Errorf("CreateRequest: %v", err)
+				return
+			}
+			if renewed, err = second.ImportBundle(h.bundle(req)); err != nil {
+				t.Errorf("ImportBundle: %v", err)
+			}
+		})
+	})
+	got, err := h.act.VerifyInstalled()
+	hb.setAfterLoad(nil)
+	if err != nil || renewed == nil {
+		t.Fatalf("VerifyInstalled = %v (renewed %v): a valid newer bundle is installed", err, renewed)
+	}
+	if got.Bundle.JTI != renewed.Bundle.JTI || got.Bundle.JTI == old.Bundle.JTI {
+		t.Fatalf("reported jti %s, want the renewed %s (not the old %s)", got.Bundle.JTI, renewed.Bundle.JTI, old.Bundle.JTI)
+	}
+}
