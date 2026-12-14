@@ -849,7 +849,9 @@ activator, err := tamga.NewOfflineActivator(tamga.OfflineConfig{
 })
 
 // 1. On the device: build a request. Show req.URL (a QR code is up to your UI),
-//    or save req.FileBytes as req.FileName (a .req file).
+//    or save req.FileBytes as req.FileName (a .req file). Look at Status() first
+//    and do not make a new request on every start: while one is pending,
+//    CreateRequest returns that same request, and PendingRequest() shows it again.
 req, err := activator.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Hostname: host})
 
 // 2. The customer opens the page, pastes the request, downloads the bundle.
@@ -861,38 +863,58 @@ verified, err := activator.ImportBundle(bundleText)
 verified, err = activator.VerifyInstalled()
 ```
 
-`CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends, and
-`CreateDeactivationReceipt()` revokes the bundle locally **first**, then returns the request that
-frees the seat once the customer submits it. `Status()` says whether nothing, a request, a bundle
-or a deactivation is outstanding.
+`CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends.
+`DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one.
+`CreateDeactivationReceipt()` revokes the bundle locally **first**, then returns the receipt that
+frees the seat once the customer submits it. The receipt is kept apart from the pending request:
+asking again returns the same receipt, `PendingReceipt()` shows it again after a restart, a new
+activation does not touch it, and only `ClearDeactivationReceipt()` forgets it (call that once the
+page confirmed the seat is free). `Status()` says whether nothing, a request, a bundle or a
+deactivation is outstanding, and whether a receipt is still owed (`ReceiptOutstanding`).
+
+The licence key never appears when an `OfflineConfig` or `*OfflineActivator` is printed, marshalled
+or logged (`fmt`, `encoding/json`, `log/slog` all show `[REDACTED]`). Read it from the environment or
+a secret store, not from a command-line argument.
 
 **Trusted time.** The activator keeps a high-water mark of the highest time it has seen, sealed in
-its state: it rises to a bundle's `iat` on import and to the system time on every successful
-`VerifyInstalled` (written at most once a minute). `TrustedNow()` is the later of the system clock
-and that mark, and it is the clock for every expiry check, so setting the clock back no longer
-extends an offline licence. A clock more than 5 minutes behind the mark
-(`OfflineConfig.RollbackTolerance`, up to 1 hour) is `ErrClockRollback`; forward jumps are allowed. Pass your
-own `Clock` in `OfflineConfig` for tests.
+its state: it rises to the system time on every successful `VerifyInstalled` (written at most once
+a minute). `TrustedNow()` is the later of the system clock and that mark, and it is the clock for
+every expiry check, so setting the clock back no longer extends an offline licence. A clock more
+than 5 minutes behind the mark (`OfflineConfig.RollbackTolerance`, 1 minute to 1 hour) makes
+`VerifyInstalled` fail with `ErrClockRollback`; forward jumps are allowed. **Importing a renewal is
+the way out of a stuck `ErrClockRollback`:** an import does not consult the mark, uses
+`max(system time, bundle iat)`, and sets the mark to that, even if it lowers it. Pass your own
+`Clock` in `OfflineConfig` for tests.
 
 **State.** One sealed record per (account, product): AES-256-GCM under a key derived from the licence
 key, the account, the product and the fingerprint. It cannot be read, edited, or moved to another
 machine. A damaged record is `ErrStateTampered`, a missing one `ErrStateMissing`; the recovery is a
-new `CreateRequest(tamga.OfflineActivate, ...)`, and the server reuses the machine's seat. The default
-`FileStateBackend` writes atomically with mode 0600 in the platform's data directory
-(`DefaultOfflineStateDir`; on iOS and Android pass a directory). To keep it somewhere else, for
+new `CreateRequest(tamga.OfflineActivate, ...)` (the only call that starts over a damaged record,
+which also forgets the time mark, the revoked-bundle list and any owed receipt), and the server
+reuses the machine's seat. The default `FileStateBackend` writes atomically (file 0600, directory
+0700, created on the first write) in the platform's data directory (`DefaultOfflineStateDir`; on iOS
+and Android pass a directory). It refuses a symlinked or oversize (over 2 MiB) state file. To keep it somewhere else, for
 example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
 and set `OfflineConfig.State`. Calls inside one process are serialised; two processes sharing one
 store are not coordinated.
 
 **Order of checks on import.** The bundle's signature (ML-DSA-87, context `tamga/offline-bundle/v1`)
-is verified against your compiled-in keys before anything inside is decoded: a forgery, a wrong
-context and an unknown key are the same `ErrOfflineBundleInvalid`. Then the account, product and
-fingerprint, the pending request (nonce and digest, constant time: `ErrOfflineNoPendingRequest`,
-`ErrOfflineNonceMismatch`), replay (`ErrOfflineBundleRevoked`), renewals only newer than the
-installed bundle (`ErrOfflineBundleOutdated`), the trusted time, and last the file pair with
-encryption required.
+is verified against your compiled-in keys before anything inside is decoded; only a key the set
+marks `active` may sign an import (a retired key still verifies a bundle that is already
+installed). A malformed file, a forgery, a wrong context and an unknown key are all the same
+`ErrOfflineBundleInvalid` with one fixed message. Then the account, product and fingerprint
+(`ErrFingerprintMismatch`), replay (`ErrOfflineBundleRevoked`), the pending request (nonce and
+digest, constant time: `ErrOfflineNoPendingRequest`, `ErrOfflineNonceMismatch`), renewals only
+newer than the installed bundle (`ErrOfflineBundleOutdated`), the time, and last the file pair
+with encryption required.
 
 **What this does not protect against.** Say it to your customers in plain words:
+
+- **The sealed state stops third parties and casual edits, not the licence holder.** The holder has
+  the licence key and the fingerprint, so can forge a state record (for example to move the time
+  mark back) and keep an offline licence running until the bundle's `exp`. The real bounds are the
+  server's `offline_ttl` and the transfer limit; a keychain- or TPM-backed `StateBackend` raises the
+  bar. A vendor that needs a hard bound must set an `offline_ttl`.
 
 - Someone who restores an older copy of the state file (a backup, a disk image) also restores its
   older time mark. A keychain-backed `StateBackend` that a user cannot copy narrows this.
