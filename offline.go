@@ -341,7 +341,8 @@ type OfflineReceipt struct {
 }
 
 // receiptRemintAge is how old a receipt's request may get before it is shown
-// as a fresh one: the server refuses a request older than 30 days.
+// as a fresh one: the server refuses a request older than 30 days. One dated
+// more than pendingFutureSkewSeconds ahead of the clock is re-minted as well.
 const receiptRemintAge = 7 * 24 * 3600
 
 // PendingReceipts returns every deactivation receipt still waiting to be
@@ -382,7 +383,7 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, e
 	receipts := slices.Clone(st.Receipts)
 	changed := false
 	for i, r := range receipts {
-		if now-r.Created <= receiptRemintAge {
+		if now-r.Created <= receiptRemintAge && r.Created-now <= pendingFutureSkewSeconds {
 			continue
 		}
 		f, err := a.fields(OfflineDeactivate, r.LicenseID, r.MachineID, OfflineMachineInfo{}, now)

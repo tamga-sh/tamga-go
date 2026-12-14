@@ -264,3 +264,28 @@ func TestOffline_AnInstalledBundleThatIsAlsoTombstonedIsRevokedOnEveryRead(t *te
 	_, err = h.act.Status()
 	wantErr(t, err, tamga.ErrOfflineBundleRevoked)
 }
+
+// A28: a receipt created while the clock ran ahead is re-minted too.
+func TestOffline_AFutureDatedReceiptIsReMintedWhenShown(t *testing.T) {
+	h := newHarness(t)
+	h.install()
+	first, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+		m["receipts"].([]any)[0].(map[string]any)["created"] = t0 + 301
+	})
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].Request.Text == first.Text || list[0].Created != t0 {
+		t.Fatalf("a receipt 301 s ahead was not re-minted: %+v, %v", list, err)
+	}
+	// Within the allowance it stays as it is.
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+		m["receipts"].([]any)[0].(map[string]any)["created"] = t0 + 300
+	})
+	again, _ := h.act.PendingReceipts()
+	if again[0].Request.Text != list[0].Request.Text || again[0].Created != t0+300 {
+		t.Fatalf("a receipt 300 s ahead must be left alone: %+v", again)
+	}
+}
