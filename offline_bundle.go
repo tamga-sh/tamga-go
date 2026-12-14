@@ -100,7 +100,11 @@ func parseOfflineEnvelope(text string) (offlineEnvelope, error) {
 // A bad signature, an unknown key and a wrong context are one error. Because
 // the kid sits inside the signed bytes it cannot pick the key before the
 // signature is known, so every key in the set is tried.
-func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet) (*offlineBundlePayload, error) {
+//
+// liveOnly restricts the signer to live (active, non-retired) keys. A bundle
+// being imported is fresh, so only a live key may have signed it; one already
+// installed may predate a rotation, so verifying it accepts any key in the set.
+func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet, liveOnly bool) (*offlineBundlePayload, error) {
 	if keys.Len() == 0 {
 		return nil, fmt.Errorf("%w: no ML-DSA-87 signing keys were supplied", ErrNoUsableSigningKey)
 	}
@@ -108,7 +112,7 @@ func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet) (*offlineBu
 	if err != nil || len(sig) != internalcrypto.MLDSA87SignatureSize {
 		return nil, ErrOfflineBundleInvalid
 	}
-	if !keys.verifyAny(internalcrypto.ContextOfflineBundle, "", []byte(env.Enc), sig) {
+	if !keys.verifyBundle([]byte(env.Enc), sig, liveOnly) {
 		return nil, ErrOfflineBundleInvalid
 	}
 	raw, err := base64.StdEncoding.DecodeString(env.Enc)
@@ -143,3 +147,20 @@ func (p *offlineBundlePayload) checkShape() error {
 }
 
 func trimBundle(text string) string { return strings.TrimSpace(text) }
+
+// verifyBundle reports whether sig is a valid bundle signature of enc under a
+// key of the set (a live one only, when liveOnly).
+func (s *SigningKeySet) verifyBundle(enc, sig []byte, liveOnly bool) bool {
+	if s == nil {
+		return false
+	}
+	for _, e := range s.entries {
+		if liveOnly && !e.key.isLive() {
+			continue
+		}
+		if internalcrypto.VerifyMLDSA87(e.publicKey, internalcrypto.ContextOfflineBundle, enc, sig) {
+			return true
+		}
+	}
+	return false
+}

@@ -901,22 +901,33 @@ func TestOffline_MalformedEnvelopes(t *testing.T) {
 	}
 }
 
-func TestOffline_KeyRotationAcceptsRetiredKeys(t *testing.T) {
+func TestOffline_ImportNeedsALiveKeyButAnInstalledBundleSurvivesRotation(t *testing.T) {
 	h := newHarness(t)
-	retired := mustKey(t)
-	keys, err := tamgatest.KeySet(h.key, retired)
+	h.install()
+	// The account rotates: a new key is live and the one that signed is retired.
+	fresh := mustKey(t)
+	rotated, err := tamgatest.KeySet(fresh, h.key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.cfg.TrustedKeys = keys
-	a := h.other()
-	req, _ := a.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{})
-	b, err := retired.BuildOfflineBundle(tamgatest.OfflineBundleSpec{Request: req.Text, Claims: tamgatest.Claims{IssuedAt: time.Unix(t0, 0)}})
+	h.cfg.TrustedKeys = rotated
+	after := h.other()
+	if _, err = after.VerifyInstalled(); err != nil {
+		t.Fatalf("an installed bundle signed by a now-retired key must keep verifying: %v", err)
+	}
+	// A new bundle signed by the retired key is refused; one by a live key is not.
+	req, err := after.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.ImportBundle(b); err != nil {
-		t.Fatalf("a bundle of a key still in the set: %v", err)
+	spec := tamgatest.OfflineBundleSpec{Request: req.Text, Kind: "renew", Claims: tamgatest.Claims{IssuedAt: time.Unix(t0+10, 0), ExpiresAt: time.Unix(t0+9000, 0)}}
+	old, _ := h.key.BuildOfflineBundle(spec)
+	if _, err = after.ImportBundle(old); !errors.Is(err, tamga.ErrOfflineBundleInvalid) {
+		t.Fatalf("a bundle from a retired key: %v", err)
+	}
+	live, _ := fresh.BuildOfflineBundle(spec)
+	if _, err = after.ImportBundle(live); err != nil {
+		t.Fatalf("a bundle from the live key: %v", err)
 	}
 }
 

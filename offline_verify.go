@@ -83,13 +83,13 @@ func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*Veri
 	}, nil
 }
 
-// openBundle runs steps 1 to 3 on a bundle text.
-func (a *OfflineActivator) openBundle(text string) (*offlineBundlePayload, error) {
+// openBundle runs steps 1 to 3 on a bundle text; liveOnly is true for an import.
+func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundlePayload, error) {
 	env, err := parseOfflineEnvelope(trimBundle(text))
 	if err != nil {
 		return nil, err
 	}
-	payload, err := verifyOfflineEnvelope(env, a.cfg.TrustedKeys)
+	payload, err := verifyOfflineEnvelope(env, a.cfg.TrustedKeys, liveOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -117,8 +117,11 @@ func (a *OfflineActivator) openBundle(text string) (*offlineBundlePayload, error
 // ErrOfflineNonceMismatch, ErrOfflineBundleRevoked, ErrOfflineBundleOutdated,
 // ErrClockRollback, ErrStateTampered, and whatever the pair verifier returns
 // (ErrProductMismatch, ErrFingerprintMismatch, *ExpiredError, ...).
+//
+// Only a live (non-retired) key of TrustedKeys may have signed the bundle; a
+// bundle already installed is later accepted from any key of the set.
 func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, error) {
-	payload, err := a.openBundle(bundleText)
+	payload, err := a.openBundle(bundleText, true)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +196,7 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if st.Installed == nil {
 		return nil, fmt.Errorf("%w: no bundle is installed", ErrStateMissing)
 	}
-	payload, err := a.openBundle(st.Installed.Bundle)
+	payload, err := a.openBundle(st.Installed.Bundle, false)
 	if err != nil {
 		return nil, err
 	}
