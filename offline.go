@@ -41,10 +41,6 @@ type OfflineConfig struct {
 	// Clock returns the system time in Unix seconds. Nil means time.Now. It is
 	// the one clock of the activator and also drives file expiry checks.
 	Clock func() int64
-	// RollbackTolerance is how far the system clock may fall behind the highest
-	// time already seen before ErrClockRollback. Zero means
-	// DefaultRollbackTolerance; the largest allowed is MaxRollbackTolerance.
-	RollbackTolerance time.Duration
 	// AccountID and ProductID are the account and product this application
 	// belongs to, as lower-case canonical UUIDs.
 	AccountID string
@@ -60,6 +56,10 @@ type OfflineConfig struct {
 	PageBaseURL string
 	// PolicyIDs, when set, restricts the bundle's files to these policies.
 	PolicyIDs []string
+	// RollbackTolerance is how far the system clock may fall behind the highest
+	// time already seen before ErrClockRollback. Zero means
+	// DefaultRollbackTolerance; the largest allowed is MaxRollbackTolerance.
+	RollbackTolerance time.Duration
 }
 
 // OfflineActivator runs the offline (air-gapped) activation flow of one
