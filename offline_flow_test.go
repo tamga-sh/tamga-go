@@ -584,8 +584,8 @@ func TestOffline_AFutureDatedPendingRequestIsNotLive(t *testing.T) {
 	if st, _ := h.act.Status(); st.State != tamga.OfflineNone || st.PendingKind != "" {
 		t.Fatalf("status = %+v, want none", st)
 	}
-	if _, err := h.act.PendingRequest(); !errors.Is(err, tamga.ErrOfflineNoPendingRequest) {
-		t.Fatalf("PendingRequest = %v", err)
+	if _, perr := h.act.PendingRequest(); !errors.Is(perr, tamga.ErrOfflineNoPendingRequest) {
+		t.Fatalf("PendingRequest = %v", perr)
 	}
 	_, err = h.act.ImportBundle(h.bundle(first))
 	wantErr(t, err, tamga.ErrOfflineNoPendingRequest)

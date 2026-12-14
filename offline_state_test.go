@@ -528,7 +528,7 @@ func TestSecretString_RendersRedactedEverywhere(t *testing.T) {
 	}
 }
 
-func TestFileStateBackend_LoadRefusesAFileSwappedAfterTheCheck(t *testing.T) {
+func TestFileStateBackend_LoadRefusesASymlinkSwappedInAfterTheCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")
 	}
@@ -553,27 +553,25 @@ func TestFileStateBackend_LoadRefusesAFileSwappedAfterTheCheck(t *testing.T) {
 	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
 		t.Fatalf("a symlink swapped in after the Lstat was followed: %v", err)
 	}
-	// A plain replacement by another regular file is the same race.
-	dir2 := t.TempDir()
-	fb2, _ := NewFileStateBackend(dir2)
-	if err := fb2.Store([]byte("state")); err != nil {
+}
+
+// A22: a concurrent Store renames a new record over the old one. That is the
+// normal write path, not tampering, and must never reach the A1 recovery. It
+// runs on every OS, Windows included.
+func TestFileStateBackend_ALegitimateRenameOverBetweenCheckAndOpenIsNotTampering(t *testing.T) {
+	dir := t.TempDir()
+	fb, _ := NewFileStateBackend(dir)
+	if err := fb.Store([]byte("state")); err != nil {
 		t.Fatal(err)
 	}
-	fb2.afterLstat = func() {
-		path := filepath.Join(dir2, offlineStateFileName)
-		// Create the replacement while the original still exists and rename it
-		// over: remove-then-create can hand the new file the old inode number,
-		// which os.SameFile cannot tell apart (it did on the CI filesystem).
-		next := path + ".next"
-		if err := os.WriteFile(next, []byte("replaced"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Rename(next, path); err != nil {
+	fb.afterLstat = func() {
+		if err := fb.Store([]byte("replaced")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, _, err := fb2.Load(); !errors.Is(err, ErrStateTampered) {
-		t.Fatalf("a file replaced between check and open: %v", err)
+	got, found, err := fb.Load()
+	if err != nil || !found || string(got) != "replaced" {
+		t.Fatalf("Load = %q, %v, %v; want the new record", got, found, err)
 	}
 }
 

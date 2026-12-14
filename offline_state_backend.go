@@ -97,7 +97,7 @@ type FileStateBackend struct {
 	// syncDir flushes the directory after the rename; nil means syncDirectory.
 	// A field so a test can make it fail.
 	syncDir func(*os.Root) error
-	// afterLstat runs between Load's Lstat and Open; a test swaps the file there.
+	// afterLstat runs between Load's Lstat and its open; a test swaps the file there.
 	afterLstat func()
 	dir        string
 }
@@ -134,20 +134,28 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	if f.afterLstat != nil {
 		f.afterLstat()
 	}
-	file, err := root.Open(offlineStateFileName)
+	// The Lstat above is only a first filter. What decides is the handle: it
+	// is opened without following a symlink or blocking on a pipe, and must be
+	// a regular file. It is never compared with the Lstat result: a concurrent
+	// Store renames a new record over the old one, which is legitimate, and an
+	// inode number can be reused.
+	file, err := openStateFile(f.dir, root, offlineStateFileName)
 	if err != nil {
+		if isSymlinkOpenError(err) {
+			return nil, false, fmt.Errorf("%w: the state file is a symbolic link", ErrStateTampered)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, false, nil
+		}
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
 	defer func() { _ = file.Close() }()
-	// Open follows a symlink that stays inside the root, and the path may have
-	// been swapped since the Lstat: the handle must be the very file that was
-	// checked, or it is not the state file.
 	opened, err := file.Stat()
 	if err != nil {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
-	if !os.SameFile(info, opened) {
-		return nil, false, fmt.Errorf("%w: the state file changed while it was being read", ErrStateTampered)
+	if !opened.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%w: the state file is not a regular file", ErrStateTampered)
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxOfflineStateFileBytes+1))
 	if err != nil {
