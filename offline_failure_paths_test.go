@@ -43,27 +43,6 @@ func TestOffline_EveryCallSurfacesAFailingBackendLoad(t *testing.T) {
 	}
 }
 
-func TestOffline_AReceiptThatCannotBeStoredFailsTheCall(t *testing.T) {
-	boom := errors.New("read-only")
-	h := newHarness(t)
-	h.install()
-	if _, err := h.act.CreateDeactivationReceipt(); err != nil {
-		t.Fatal(err)
-	}
-	h.now.Store(t0 + 8*24*3600) // the receipt is stale and must be re-stored when shown
-	h.backend.failSave = boom
-	if _, err := h.act.PendingReceipts(); !errors.Is(err, boom) {
-		t.Fatalf("PendingReceipts = %v, want the store error", err)
-	}
-	if _, err := h.act.CreateDeactivationReceipt(); !errors.Is(err, boom) {
-		t.Fatalf("CreateDeactivationReceipt = %v, want the store error", err)
-	}
-	h.backend.failSave = nil
-	if err := h.act.ClearDeactivationReceipt("nope"); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestOffline_ForgedButSealedRecordsAreRefusedOrAnswered(t *testing.T) {
 	t.Run("a renewal pending with nothing installed", func(t *testing.T) {
 		h := newHarness(t)

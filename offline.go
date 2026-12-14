@@ -382,10 +382,14 @@ func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 }
 
 // remintStaleReceipts replaces the request of every receipt older than
-// receiptRemintAge by a fresh one for the same jti, licence and machine, and
-// stores the record when anything changed. The caller holds a.mu.
+// receiptRemintAge, or dated ahead of the trusted time, by a fresh one for the
+// same jti, licence and machine, and stores the record when anything changed.
+// A record that cannot be stored does not fail it: every receipt stays listable. The caller holds a.mu.
 func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, error) {
-	now := a.clock()
+	// The trusted time, not the raw system clock, and without the rollback
+	// check: a clock set back must neither re-mint a receipt on every call
+	// (everything would look future-dated) nor hide the receipts.
+	now := max(a.clock(), st.HighWater, a.memoHW)
 	receipts := slices.Clone(st.Receipts)
 	changed := false
 	for i, r := range receipts {
@@ -398,7 +402,7 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, e
 		}
 		req, _, err := finishOfflineRequest(f, a.cfg.PageBaseURL)
 		if err != nil {
-			return st, err
+			return st, err // no entropy: nothing can be minted, and nothing else would work either
 		}
 		receipts[i].Text, receipts[i].Created = req.Text, now
 		changed = true
@@ -407,9 +411,10 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, e
 		return st, nil
 	}
 	st.Receipts = receipts
-	if err := a.save(st, false); err != nil {
-		return st, err
-	}
+	st.HighWater = max(st.HighWater, now)
+	// A failed write is not fatal: the caller still gets the re-minted text
+	// from st, and the next call mints again.
+	_ = a.save(st, false)
 	return st, nil
 }
 

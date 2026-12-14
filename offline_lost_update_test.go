@@ -15,13 +15,13 @@ import (
 // hookBackend lets a test run code at chosen points of a call that uses it:
 // after the n-th Load has returned, and when a lock is requested.
 type hookBackend struct {
-	hookMu      sync.Mutex
-	afterLoad   func(n int32)
-	hideFromNth int32 // from this Load on, report the record as missing (0: never)
+	afterLoad func(n int32)
 	tamga.MemoryStateBackend
-	loads  atomic.Int32
-	stores atomic.Int32
-	held   atomic.Int32 // state locks currently held through this backend
+	hookMu      sync.Mutex
+	hideFromNth int32 // from this Load on, report the record as missing (0: never)
+	loads       atomic.Int32
+	stores      atomic.Int32
+	held        atomic.Int32 // state locks currently held through this backend
 }
 
 func (b *hookBackend) Load() ([]byte, bool, error) {

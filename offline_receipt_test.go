@@ -289,3 +289,55 @@ func TestOffline_AFutureDatedReceiptIsReMintedWhenShown(t *testing.T) {
 		t.Fatalf("a receipt 300 s ahead must be left alone: %+v", again)
 	}
 }
+
+// A36: a re-mint never hides a receipt. If the record cannot be stored, the
+// receipt is still listed, with its re-minted text.
+func TestOffline_AReceiptIsStillListedWhenItsReMintCannotBeStored(t *testing.T) {
+	const day = int64(24 * 3600)
+	h := newHarness(t)
+	h.install()
+	first, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 8*day)
+	h.backend.failSave = errors.New("disk full")
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].Request.Text == first.Text || list[0].Created != t0+8*day {
+		t.Fatalf("a stale receipt must be listed re-minted although it cannot be stored: %+v, %v", list, err)
+	}
+	shown, err := h.act.CreateDeactivationReceipt()
+	if err != nil || shown.Text == first.Text {
+		t.Fatalf("CreateDeactivationReceipt = %v, %v", shown, err)
+	}
+	h.backend.failSave = nil
+	if list, err = h.act.PendingReceipts(); err != nil || len(list) != 1 || list[0].Created != t0+8*day {
+		t.Fatalf("after the store recovered: %+v, %v", list, err)
+	}
+}
+
+// A36: a receipt is re-minted against the trusted time, so a system clock set
+// back does not make every stored receipt look future-dated and rewrite it on
+// each call.
+func TestOffline_AClockSetBackDoesNotReMintReceiptsOnEveryCall(t *testing.T) {
+	const day = int64(24 * 3600)
+	h := newHarness(t)
+	h.install()
+	if _, err := h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 8*day)
+	list, err := h.act.PendingReceipts() // re-minted at t0+8d
+	if err != nil || len(list) != 1 || list[0].Created != t0+8*day {
+		t.Fatalf("PendingReceipts = %+v, %v", list, err)
+	}
+	h.now.Store(t0 + day) // the clock jumps back a week
+	writes := h.backend.stores.Load()
+	again, err := h.act.PendingReceipts()
+	if err != nil || len(again) != 1 || again[0].Request.Text != list[0].Request.Text {
+		t.Fatalf("a receipt must not be re-minted again: %+v, %v", again, err)
+	}
+	if h.backend.stores.Load() != writes {
+		t.Fatal("PendingReceipts wrote the record again")
+	}
+}
