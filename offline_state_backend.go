@@ -112,7 +112,11 @@ func NewFileStateBackend(dir string) (*FileStateBackend, error) {
 	if dir == "" {
 		return nil, offlineConfigErr("the state directory is empty")
 	}
-	return &FileStateBackend{dir: dir}, nil
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, offlineConfigErr("the state directory cannot be made absolute: %v", err)
+	}
+	return &FileStateBackend{dir: abs}, nil
 }
 
 // Load implements StateBackend.

@@ -594,3 +594,24 @@ func TestFileStateBackend_ADirectoryAtTheStatePathIsTamperedOnLoadAndAClearError
 		t.Fatalf("Store left files behind: %v", entries)
 	}
 }
+
+// A32: the directory is resolved at construction, so a later chdir cannot move
+// the record.
+func TestNewFileStateBackend_ResolvesARelativeDirectoryAtConstruction(t *testing.T) {
+	base := t.TempDir()
+	t.Chdir(base)
+	fb, err := NewFileStateBackend("state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(fb.dir) {
+		t.Fatalf("dir = %q, want an absolute path", fb.dir)
+	}
+	t.Chdir(t.TempDir())
+	if err = fb.Store([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(base, "state", offlineStateFileName)); err != nil {
+		t.Fatalf("the record is not where the directory was resolved: %v", err)
+	}
+}
