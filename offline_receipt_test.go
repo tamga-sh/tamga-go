@@ -250,3 +250,17 @@ func TestOffline_AReceiptOlderThanAWeekIsReMintedWhenShown(t *testing.T) {
 		t.Fatalf("status = %+v", st)
 	}
 }
+
+// A26: a record that holds a bundle and its tombstone (a lost update restored
+// the bundle) must not verify.
+func TestOffline_AnInstalledBundleThatIsAlsoTombstonedIsRevokedOnEveryRead(t *testing.T) {
+	h := newHarness(t)
+	installed := h.install()
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+		m["tombstones"] = []any{installed.Bundle.JTI}
+	})
+	_, err := h.act.VerifyInstalled()
+	wantErr(t, err, tamga.ErrOfflineBundleRevoked)
+	_, err = h.act.Status()
+	wantErr(t, err, tamga.ErrOfflineBundleRevoked)
+}

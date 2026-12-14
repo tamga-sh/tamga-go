@@ -267,6 +267,9 @@ func (a *OfflineActivator) Status() (OfflineStatus, error) {
 	if err != nil {
 		return OfflineStatus{}, err
 	}
+	if st.Installed != nil && st.hasTombstone(st.Installed.JTI) {
+		return OfflineStatus{}, ErrOfflineBundleRevoked
+	}
 	out := OfflineStatus{ReceiptOutstanding: len(st.Receipts) > 0}
 	pending := st.livePending(a.clock())
 	if pending != nil {

@@ -214,6 +214,9 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if st.Installed == nil {
 		return nil, fmt.Errorf("%w: no bundle is installed", ErrStateMissing)
 	}
+	if st.hasTombstone(st.Installed.JTI) {
+		return nil, ErrOfflineBundleRevoked
+	}
 	payload, err := a.openBundle(st.Installed.Bundle, false)
 	if err != nil {
 		return nil, err
