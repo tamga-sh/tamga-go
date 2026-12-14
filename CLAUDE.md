@@ -44,6 +44,8 @@ tamga-go/
 ├── checkout_machine.go         # .machine parse/verify — ML-DSA-87 + HKDF
 ├── signing_key.go              # signing-keys resource, KeyID(kid) derivation, SigningKeySet
 ├── checkout_key_set.go         # VerifyWithKeySet for both file types — survives key rotation
+├── offline.go, offline_*.go    # offline (air-gapped) activation, module 21: OfflineActivator, tor1 request builder,
+│                               # sealed state + StateBackend/FileStateBackend, .tamga bundle import/verify
 ├── proof.go                    # offline proof generation (the v3 verifier is proof_v3.go)
 ├── errors.go                   # JSON:API Error/ErrorResponse, APIError Is/As
 │

@@ -826,6 +826,87 @@ fmt.Println("proof valid:", err == nil, payload != nil)
 Proofs of the earlier generations (`"v1x0."` and `"v2."`) are refused as malformed; there is no
 fallback verifier.
 
+## Offline activation
+
+For a device that never reaches the Internet. The device shows a request, the customer carries it
+to the **offline activation page** on any connected phone or computer (types the licence key,
+downloads a `.tamga` bundle), and carries the bundle back, on a USB stick if need be. The same
+exchange renews an expiring bundle and hands a seat back. `OfflineActivator` does no networking.
+A bundle holds an ordinary encrypted `.lic` and `.machine`, checked by
+`VerifyLicenseAndMachine` as in "Offline verification" above.
+
+```go
+keys, _ := tamga.NewSigningKeySetFromPublicKeys(compiledInPublicKey) // never fetched at runtime
+fp, _ := tamga.NewDetector("my-app").Detect()
+
+activator, err := tamga.NewOfflineActivator(tamga.OfflineConfig{
+	AccountID:   accountID,
+	ProductID:   productID,
+	LicenseKey:  licenseKey,
+	Fingerprint: fp,
+	TrustedKeys: keys,
+	PageBaseURL: "https://console.example.com", // optional: adds the page URL to a request
+})
+
+// 1. On the device: build a request. Show req.URL (a QR code is up to your UI),
+//    or save req.FileBytes as req.FileName (a .req file).
+req, err := activator.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Hostname: host})
+
+// 2. The customer opens the page, pastes the request, downloads the bundle.
+
+// 3. On the device: import it.
+verified, err := activator.ImportBundle(bundleText)
+
+// 4. At every start (and before gated features):
+verified, err = activator.VerifyInstalled()
+```
+
+`CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends, and
+`CreateDeactivationReceipt()` revokes the bundle locally **first**, then returns the request that
+frees the seat once the customer submits it. `Status()` says whether nothing, a request, a bundle
+or a deactivation is outstanding.
+
+**Trusted time.** The activator keeps a high-water mark of the highest time it has seen, sealed in
+its state: it rises to a bundle's `iat` on import and to the system time on every successful
+`VerifyInstalled` (written at most once a minute). `TrustedNow()` is the later of the system clock
+and that mark, and it is the clock for every expiry check, so setting the clock back no longer
+extends an offline licence. A clock more than 5 minutes behind the mark
+(`WithRollbackTolerance`, 0 to 1 hour) is `ErrClockRollback`; forward jumps are allowed. Pass your
+own `Clock` in `OfflineConfig` for tests.
+
+**State.** One sealed record per (account, product): AES-256-GCM under a key derived from the licence
+key, the account, the product and the fingerprint. It cannot be read, edited, or moved to another
+machine. A damaged record is `ErrStateTampered`, a missing one `ErrStateMissing`; the recovery is a
+new `CreateRequest(tamga.OfflineActivate, ...)`, and the server reuses the machine's seat. The default
+`FileStateBackend` writes atomically with mode 0600 in the platform's data directory
+(`DefaultOfflineStateDir`; on iOS and Android pass a directory). To keep it somewhere else, for
+example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
+and set `OfflineConfig.State`. Calls inside one process are serialised; two processes sharing one
+store are not coordinated.
+
+**Order of checks on import.** The bundle's signature (ML-DSA-87, context `tamga/offline-bundle/v1`)
+is verified against your compiled-in keys before anything inside is decoded: a forgery, a wrong
+context and an unknown key are the same `ErrOfflineBundleInvalid`. Then the account, product and
+fingerprint, the pending request (nonce and digest, constant time: `ErrOfflineNoPendingRequest`,
+`ErrOfflineNonceMismatch`), replay (`ErrOfflineBundleRevoked`), renewals only newer than the
+installed bundle (`ErrOfflineBundleOutdated`), the trusted time, and last the file pair with
+encryption required.
+
+**What this does not protect against.** Say it to your customers in plain words:
+
+- Someone who restores an older copy of the state file (a backup, a disk image) also restores its
+  older time mark. A keychain-backed `StateBackend` that a user cannot copy narrows this.
+- A machine cloned with its state and a weak fingerprint (`OS_INSTALL`) runs on both copies until
+  the bundle's `offline_ttl` ends. Use a bounded TTL and a policy `fingerprint_min_strength`.
+- A deactivation receipt cannot prove the device deleted its copy of the bundle; the seat is
+  free only after the receipt is submitted, and the bundle's expiry bounds the rest.
+- A forgotten receipt keeps a seat; the vendor can reclaim it.
+- The request in the page URL fragment is never sent to a server, but anyone who sees the screen or
+  the `.req` file sees the machine name and fingerprint.
+
+For tests, `Key.BuildOfflineBundle` in `tamgatest` answers a request the way the server does.
+A complete program is in [`examples/offline_activation`](examples/offline_activation/main.go).
+
 ## Testing your integration
 
 Every Tamga signature is ML-DSA-87 with a context string per format, so a test cannot sign its own
@@ -880,6 +961,7 @@ entry point signs any bytes you give it, for malformed-file tests):
 | Machine file | `MachineFile`, `EncryptedMachineFile`, `SignMachineFile`, `SignEncryptedMachineFile`, payload via `MachineSpec.Payload` |
 | Offline proof | `OfflineProof`, `SignOfflineProof`, `ProofSpec.Expectation` for the verifier |
 | Signed validation response | `SignedValidationResponse`, `SignedValidationResponseFor` (for an `httptest` handler), `ValidationReplyBody`, `NonceFromAcceptSignature` |
+| Offline bundle | `BuildOfflineBundle` (answers a tor1 request), `OfflineBundleSpec`, `SignOfflineBundle`, `WrapOfflineBundle` |
 | Key set | `KeySet(current, retired...)`, `Key.SigningKey` |
 
 Specs default to one consistent licence, machine and account (`tamgatest.Default*`), so a licence
