@@ -1140,28 +1140,129 @@ func TestOffline_ConfigValidation(t *testing.T) {
 	}
 }
 
-func TestOffline_ConcurrentUseIsSafe(t *testing.T) {
+func TestOffline_ConcurrentUseLeavesOneConsistentRecord(t *testing.T) {
 	h := newHarness(t)
-	h.install()
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	h.install(longLived)
+	const workers, rounds = 8, 5
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		texts = map[string]int{}
+	)
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 5; j++ {
+			for j := 0; j < rounds; j++ {
 				if _, err := h.act.VerifyInstalled(); err != nil {
 					t.Error(err)
 				}
 				if _, err := h.act.Status(); err != nil {
 					t.Error(err)
 				}
-				if _, err := h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{}); err != nil {
+				req, err := h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
+				if err != nil {
 					t.Error(err)
+					continue
 				}
+				mu.Lock()
+				texts[req.Text]++
+				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
+
+	// CreateRequest is idempotent while a request is pending, so exactly one
+	// request came out of 40 racing calls.
+	if len(texts) != 1 {
+		t.Fatalf("%d different renewal requests came out of %d calls, want 1", len(texts), workers*rounds)
+	}
+	// The stored record is intact, still installed, with that one renewal pending.
+	fresh := h.other()
+	st, err := fresh.Status()
+	if err != nil || st.State != tamga.OfflineInstalled || st.PendingKind != tamga.OfflineRenew {
+		t.Fatalf("status after the race = %+v, %v", st, err)
+	}
+	pending, err := fresh.PendingRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if texts[pending.Text] != workers*rounds {
+		t.Fatalf("the stored pending request is not the one every caller got")
+	}
+	if _, err := fresh.VerifyInstalled(); err != nil {
+		t.Fatal(err)
+	}
+	renewal := h.bundle(pending, func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+10, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+	})
+	if _, err := fresh.ImportBundle(renewal); err != nil {
+		t.Fatalf("the surviving request must be answerable: %v", err)
+	}
+}
+
+func TestOffline_ConcurrentImportsOfOneBundleInstallItOnce(t *testing.T) {
+	h := newHarness(t)
+	b := h.bundle(h.request(tamga.OfflineActivate))
+	var (
+		wg     sync.WaitGroup
+		wins   atomic.Int32
+		stales atomic.Int32
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := h.act.ImportBundle(b)
+			switch {
+			case err == nil:
+				wins.Add(1)
+			case errors.Is(err, tamga.ErrOfflineNoPendingRequest):
+				stales.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if wins.Load() != 1 || stales.Load() != 7 {
+		t.Fatalf("%d imports succeeded and %d found nothing pending, want 1 and 7", wins.Load(), stales.Load())
+	}
+	if _, err := h.act.VerifyInstalled(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOffline_AnyDamagedByteOfTheStoredRecordIsTamperingForEveryOperation(t *testing.T) {
+	h := newHarness(t)
+	h.install()
+	blob, _, _ := h.backend.Load()
+	for name, at := range map[string]int{"nonce": 3, "ciphertext": 20, "tag": len(blob) - 3} {
+		h2 := newHarness(t)
+		h2.install()
+		flip(t, h2.backend, at)
+		for op, call := range map[string]func() error{
+			"status": func() error { _, e := h2.act.Status(); return e },
+			"verify": func() error { _, e := h2.act.VerifyInstalled(); return e },
+			"now":    func() error { _, e := h2.act.TrustedNow(); return e },
+			"renew":  func() error { _, e := h2.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{}); return e },
+		} {
+			if err := call(); !errors.Is(err, tamga.ErrStateTampered) {
+				t.Errorf("%s byte, %s: err = %v, want ErrStateTampered", name, op, err)
+			}
+		}
+	}
+	// A record cut short is the same thing.
+	short := newHarness(t)
+	short.install()
+	data, _, _ := short.backend.Load()
+	if err := short.backend.MemoryStateBackend.Store(data[:len(data)/2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := short.act.VerifyInstalled(); !errors.Is(err, tamga.ErrStateTampered) {
+		t.Fatalf("truncated record: %v", err)
+	}
 }
 
 func TestOffline_ErrorsNeverCarryTheLicenseKey(t *testing.T) {

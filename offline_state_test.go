@@ -446,3 +446,41 @@ func TestOfflineStateSealer_NeverPrintsItsKeyMaterial(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineState_TamperIsDetectedInEveryRegionAndEveryTruncation(t *testing.T) {
+	blob, err := testSealer().seal(offlineState{V: offlineStateVersion, HighWater: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tagSize = 16
+	regions := map[string][2]int{
+		"nonce":      {0, offlineStateNonceSize},
+		"ciphertext": {offlineStateNonceSize, len(blob) - tagSize},
+		"tag":        {len(blob) - tagSize, len(blob)},
+	}
+	for name, r := range regions {
+		if r[1] <= r[0] {
+			t.Fatalf("region %s is empty in a %d byte record", name, len(blob))
+		}
+		for i := r[0]; i < r[1]; i++ {
+			for _, mask := range []byte{0x01, 0x80, 0xff} {
+				bad := bytes.Clone(blob)
+				bad[i] ^= mask
+				if _, err := testSealer().open(bad); !errors.Is(err, ErrStateTampered) {
+					t.Fatalf("%s byte %d ^ %#x: err = %v, want ErrStateTampered", name, i, mask, err)
+				}
+			}
+		}
+	}
+	for n := 0; n < len(blob); n++ {
+		if _, err := testSealer().open(blob[:n]); !errors.Is(err, ErrStateTampered) {
+			t.Fatalf("a record cut to %d of %d bytes: err = %v", n, len(blob), err)
+		}
+	}
+	if _, err := testSealer().open(append(bytes.Clone(blob), 0)); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("a record with a byte appended: %v", err)
+	}
+	if got, err := testSealer().open(blob); err != nil || got.HighWater != 7 {
+		t.Fatalf("the untouched record must still open: %v", err)
+	}
+}
