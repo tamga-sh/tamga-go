@@ -177,7 +177,22 @@ func isLowerHexDigest(s string) bool {
 	return true
 }
 
-func trimBundle(text string) string { return strings.TrimSpace(text) }
+// canonicalBundle re-armours the signed enc and sig (and alg) of env: what is
+// stored for an installed bundle, so padding the signature does not cover
+// (unknown envelope members, blank lines, long lines) never reaches the sealed
+// record.
+func canonicalBundle(env offlineEnvelope) string {
+	raw, _ := json.Marshal(offlineEnvelope{Enc: env.Enc, Sig: env.Sig, Alg: env.Alg}) // three strings: cannot fail
+	body := base64.StdEncoding.EncodeToString(raw)
+	var b strings.Builder
+	b.WriteString(offlineBundlePEMHeader + "\n")
+	for len(body) > 64 {
+		b.WriteString(body[:64] + "\n")
+		body = body[64:]
+	}
+	b.WriteString(body + "\n" + offlineBundlePEMFooter + "\n")
+	return b.String()
+}
 
 // verifyBundle reports whether sig is a valid bundle signature of enc under a
 // key of the set (a live one only, when liveOnly).

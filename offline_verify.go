@@ -84,22 +84,22 @@ func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*Veri
 }
 
 // openBundle runs steps 1 to 3 on a bundle text; liveOnly is true for an import.
-func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundlePayload, error) {
+func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundlePayload, offlineEnvelope, error) {
 	env, err := parseOfflineEnvelope(text)
 	if err != nil {
-		return nil, err
+		return nil, env, err
 	}
 	payload, err := verifyOfflineEnvelope(env, a.cfg.TrustedKeys, liveOnly)
 	if err != nil {
-		return nil, err
+		return nil, env, err
 	}
 	if err := payload.checkShape(); err != nil {
-		return nil, err
+		return nil, env, err
 	}
 	if err := a.checkAgainstConfig(payload); err != nil {
-		return nil, err
+		return nil, env, err
 	}
-	return payload, nil
+	return payload, env, nil
 }
 
 // ImportBundle installs the bundle that answers the pending request.
@@ -130,7 +130,7 @@ func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundl
 // to it, even when that lowers it: importing a renewal is how a device recovers
 // from a clock that was once set far forward (ErrClockRollback on every start).
 func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, error) {
-	payload, err := a.openBundle(bundleText, true)
+	payload, env, err := a.openBundle(bundleText, true)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +184,7 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 		return nil, err
 	}
 	st.Installed = &offlineInstalled{
-		Bundle: trimBundle(bundleText), JTI: payload.Meta.JTI, IAT: payload.Meta.IAT,
+		Bundle: canonicalBundle(env), JTI: payload.Meta.JTI, IAT: payload.Meta.IAT,
 		EXP: verified.Bundle.ExpiresAt, LicenseID: at.LicenseID, MachineID: at.MachineID,
 	}
 	st.Pending = nil
@@ -217,7 +217,7 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if st.hasTombstone(st.Installed.JTI) {
 		return nil, ErrOfflineBundleRevoked
 	}
-	payload, err := a.openBundle(st.Installed.Bundle, false)
+	payload, _, err := a.openBundle(st.Installed.Bundle, false)
 	if err != nil {
 		return nil, err
 	}

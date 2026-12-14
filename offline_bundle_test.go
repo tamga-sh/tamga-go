@@ -211,3 +211,36 @@ func TestOffline_AnExpiryNotAfterTheIssueTimeIsAShapeError(t *testing.T) {
 		})
 	}
 }
+
+// A29: what is stored is the signed enc and sig re-armoured, not the imported
+// text, so unsigned padding (extra envelope members, blank lines) cannot grow
+// the sealed record toward its size cap.
+func TestOffline_TheInstalledBundleIsStoredCanonically(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	good := h.bundle(req)
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(good), "-----BEGIN TAMGA OFFLINE BUNDLE-----"), "-----END TAMGA OFFLINE BUNDLE-----"))
+	envJSON, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env map[string]any
+	if err = json.Unmarshal(envJSON, &env); err != nil {
+		t.Fatal(err)
+	}
+	env["padding"] = strings.Repeat("x", 400_000)
+	padded, _ := json.Marshal(env)
+	text := "\n\n-----BEGIN TAMGA OFFLINE BUNDLE-----\n" + base64.StdEncoding.EncodeToString(padded) +
+		"\n-----END TAMGA OFFLINE BUNDLE-----\n\n\n"
+	if _, err = h.act.ImportBundle(text); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) { stored = m["installed"].(map[string]any)["bundle"].(string) })
+	if len(stored) > len(good)+16 || strings.Contains(stored, "padding") {
+		t.Fatalf("stored %d bytes for a %d-byte canonical bundle", len(stored), len(good))
+	}
+	if _, err = h.other().VerifyInstalled(); err != nil {
+		t.Fatalf("the canonical copy must verify: %v", err)
+	}
+}
