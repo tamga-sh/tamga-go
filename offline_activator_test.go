@@ -759,16 +759,16 @@ func TestOffline_SignedButMalformedPayloads(t *testing.T) {
 		edit func(map[string]any)
 		want error
 	}{
-		"wrong type":    {func(p map[string]any) { p["data"].(map[string]any)["type"] = "licenses" }, tamga.ErrInvalidPayload},
-		"deactivate":    {func(p map[string]any) { attrs(p)["kind"] = "deactivate" }, tamga.ErrInvalidPayload},
-		"id is not jti": {func(p map[string]any) { p["data"].(map[string]any)["id"] = "other" }, tamga.ErrInvalidPayload},
-		"no meta":       {func(p map[string]any) { delete(p, "meta") }, tamga.ErrMissingClaims},
-		"no machine":    {func(p map[string]any) { attrs(p)["machine_file"] = "" }, tamga.ErrInvalidPayload},
-		"no nonce":      {func(p map[string]any) { delete(attrs(p), "request_nonce") }, tamga.ErrInvalidPayload},
-		"exp dropped":   {func(p map[string]any) { delete(p["meta"].(map[string]any), "exp") }, tamga.ErrInvalidPayload},
-		"exp changed":   {func(p map[string]any) { p["meta"].(map[string]any)["exp"] = float64(t0 + 5) }, tamga.ErrInvalidPayload},
-		"machine id":    {func(p map[string]any) { attrs(p)["machine_id"] = otherUUID }, tamga.ErrInvalidPayload},
-		"license id":    {func(p map[string]any) { attrs(p)["license_id"] = otherUUID }, tamga.ErrInvalidPayload},
+		"wrong type":    {func(p map[string]any) { p["data"].(map[string]any)["type"] = "licenses" }, tamga.ErrOfflineBundleInvalid},
+		"deactivate":    {func(p map[string]any) { attrs(p)["kind"] = "deactivate" }, tamga.ErrOfflineBundleInvalid},
+		"id is not jti": {func(p map[string]any) { p["data"].(map[string]any)["id"] = "other" }, tamga.ErrOfflineBundleInvalid},
+		"no meta":       {func(p map[string]any) { delete(p, "meta") }, tamga.ErrOfflineBundleInvalid},
+		"no machine":    {func(p map[string]any) { attrs(p)["machine_file"] = "" }, tamga.ErrOfflineBundleInvalid},
+		"no nonce":      {func(p map[string]any) { delete(attrs(p), "request_nonce") }, tamga.ErrOfflineBundleInvalid},
+		"exp dropped":   {func(p map[string]any) { delete(p["meta"].(map[string]any), "exp") }, tamga.ErrOfflineBundleInvalid},
+		"exp changed":   {func(p map[string]any) { p["meta"].(map[string]any)["exp"] = float64(t0 + 5) }, tamga.ErrOfflineBundleInvalid},
+		"machine id":    {func(p map[string]any) { attrs(p)["machine_id"] = otherUUID }, tamga.ErrOfflineBundleInvalid},
+		"license id":    {func(p map[string]any) { attrs(p)["license_id"] = otherUUID }, tamga.ErrOfflineBundleInvalid},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1023,5 +1023,52 @@ func TestOffline_ErrorsNeverCarryTheLicenseKey(t *testing.T) {
 		if err == nil || strings.Contains(fmt.Sprint(err), tamgatest.DefaultLicenseKey) {
 			t.Fatalf("err = %v", err)
 		}
+	}
+}
+
+func TestOffline_EverythingBeforeTheSignatureIsOneOpaqueError(t *testing.T) {
+	h := newHarness(t)
+	good := h.bundle(h.request(tamga.OfflineActivate))
+	enc, sig := envelopeParts(t, good)
+	sigRaw, _ := base64.StdEncoding.DecodeString(sig)
+	flipped := bytes.Clone(sigRaw)
+	flipped[7] ^= 1
+	wrap := func(enc, sig, alg string) string {
+		s, _ := tamgatest.WrapOfflineBundle(enc, sig, alg)
+		return s
+	}
+	pem := func(body string) string {
+		return "-----BEGIN TAMGA OFFLINE BUNDLE-----\n" + body + "\n-----END TAMGA OFFLINE BUNDLE-----\n"
+	}
+	stranger, _ := mustKey(t).BuildOfflineBundle(tamgatest.OfflineBundleSpec{RequestNonce: "n", RequestDigest: "d"})
+	cases := map[string]string{
+		"empty":         "",
+		"no markers":    "hello",
+		"not base64":    pem("%%%%"),
+		"not json":      pem(base64.StdEncoding.EncodeToString([]byte("x"))),
+		"trailing":      pem(base64.StdEncoding.EncodeToString([]byte(`{"enc":"a","sig":"b","alg":"base64+ml-dsa-87"} 1`))),
+		"oversized":     pem(strings.Repeat("A", 2<<20)),
+		"wrong alg":     wrap(enc, sig, "aes-256-gcm+ml-dsa-87"),
+		"short sig":     wrap(enc, base64.StdEncoding.EncodeToString(sigRaw[:9]), "base64+ml-dsa-87"),
+		"sig not b64":   wrap(enc, "%%", "base64+ml-dsa-87"),
+		"bad signature": wrap(enc, base64.StdEncoding.EncodeToString(flipped), "base64+ml-dsa-87"),
+		"foreign key":   stranger,
+	}
+	for name, b := range cases {
+		_, err := h.act.ImportBundle(b)
+		if !errors.Is(err, tamga.ErrOfflineBundleInvalid) || err.Error() != tamga.ErrOfflineBundleInvalid.Error() {
+			t.Errorf("%s: err = %q, want exactly the fixed ErrOfflineBundleInvalid message", name, err)
+		}
+	}
+}
+
+func TestOffline_EnvelopeAndPayloadToleranceForNewMembers(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	enc, sig := envelopeParts(t, h.bundle(req))
+	raw, _ := json.Marshal(map[string]any{"enc": enc, "sig": sig, "alg": "base64+ml-dsa-87", "added_by_a_newer_server": 1})
+	b := "-----BEGIN TAMGA OFFLINE BUNDLE-----\n" + base64.StdEncoding.EncodeToString(raw) + "\n-----END TAMGA OFFLINE BUNDLE-----\n"
+	if _, err := h.act.ImportBundle(b); err != nil {
+		t.Fatalf("an envelope with an unknown member: %v", err)
 	}
 }

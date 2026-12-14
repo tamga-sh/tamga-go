@@ -67,11 +67,11 @@ func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*Veri
 	}
 	if !constantTimeEqual(pair.License.Payload.Data.ID, at.LicenseID) ||
 		!constantTimeEqual(pair.Machine.Payload.Data.ID, at.MachineID) {
-		return nil, fmt.Errorf("%w: the bundle names other ids than its files", ErrInvalidPayload)
+		return nil, bundleInvalid("the bundle names other ids than its files")
 	}
 	exp := pair.Machine.Payload.Claims.ExpiresAt
 	if (p.Meta.EXP != nil) != (exp != 0) || (p.Meta.EXP != nil && *p.Meta.EXP != exp) {
-		return nil, fmt.Errorf("%w: the bundle expiry is not its machine file's", ErrInvalidPayload)
+		return nil, bundleInvalid("the bundle expiry is not its machine file's")
 	}
 	return &VerifiedOffline{
 		License: pair.License,

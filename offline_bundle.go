@@ -56,35 +56,41 @@ type offlineBundlePayload struct {
 	} `json:"data"`
 }
 
+// bundleInvalid is a post-signature structural failure: the bundle is authentic
+// but not what it must be, so the message may say what.
 func bundleInvalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrOfflineBundleInvalid, fmt.Sprintf(format, args...))
 }
 
 // parseOfflineEnvelope strips the PEM markers and decodes the envelope. It
 // reads structure only: nothing in it is trusted until its signature verifies.
+// Every failure here, and in the signature check after it, is the bare
+// ErrOfflineBundleInvalid with one fixed message, so nothing about an
+// unauthenticated file (its size, markers, alg, encoding or key) can be probed.
+// Members the envelope does not know are ignored: the signature covers enc, and
+// a newer server adding one must not break deployed apps.
 func parseOfflineEnvelope(text string) (offlineEnvelope, error) {
 	var env offlineEnvelope
 	if len(text) > maxOfflineBundleBytes {
-		return env, bundleInvalid("the bundle is larger than %d bytes", maxOfflineBundleBytes)
+		return env, ErrOfflineBundleInvalid
 	}
 	body, err := stripPEM(text, offlineBundlePEMHeader, offlineBundlePEMFooter)
 	if err != nil {
-		return env, bundleInvalid("missing the BEGIN/END TAMGA OFFLINE BUNDLE markers")
+		return env, ErrOfflineBundleInvalid
 	}
 	raw, err := base64.StdEncoding.DecodeString(body)
 	if err != nil {
-		return env, bundleInvalid("the body is not base64")
+		return env, ErrOfflineBundleInvalid
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
-		return env, bundleInvalid("the envelope is not the expected JSON")
+		return env, ErrOfflineBundleInvalid
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return env, bundleInvalid("trailing data after the envelope")
+		return env, ErrOfflineBundleInvalid
 	}
 	if env.Alg != AlgBase64MLDSA87 {
-		return env, bundleInvalid("alg is not %q", AlgBase64MLDSA87)
+		return env, ErrOfflineBundleInvalid
 	}
 	return env, nil
 }
@@ -100,10 +106,10 @@ func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet) (*offlineBu
 	}
 	sig, err := base64.StdEncoding.DecodeString(env.Sig)
 	if err != nil || len(sig) != internalcrypto.MLDSA87SignatureSize {
-		return nil, bundleInvalid("the signature is malformed")
+		return nil, ErrOfflineBundleInvalid
 	}
 	if !keys.verifyAny(internalcrypto.ContextOfflineBundle, "", []byte(env.Enc), sig) {
-		return nil, bundleInvalid("the signature does not verify")
+		return nil, ErrOfflineBundleInvalid
 	}
 	raw, err := base64.StdEncoding.DecodeString(env.Enc)
 	if err != nil {
@@ -122,16 +128,16 @@ func (p *offlineBundlePayload) checkShape() error {
 	a := p.Data.Attributes
 	switch {
 	case p.Meta == nil:
-		return fmt.Errorf("%w: the bundle carries no meta claims", ErrMissingClaims)
+		return bundleInvalid("the bundle carries no meta claims")
 	case p.Data.Type != bundleTypeName:
-		return fmt.Errorf("%w: the signed resource is not an offline bundle", ErrInvalidPayload)
+		return bundleInvalid("the signed resource is not an offline bundle")
 	case a.Kind != string(OfflineActivate) && a.Kind != string(OfflineRenew):
-		return fmt.Errorf("%w: a bundle answers activate or renew, not %q", ErrInvalidPayload, a.Kind)
+		return bundleInvalid("a bundle answers activate or renew, not %q", a.Kind)
 	case p.Data.ID == "" || !constantTimeEqual(p.Data.ID, p.Meta.JTI):
-		return fmt.Errorf("%w: the bundle id is not its jti", ErrInvalidPayload)
+		return bundleInvalid("the bundle id is not its jti")
 	case a.LicenseID == "" || a.MachineID == "" || a.RequestNonce == "" || a.RequestDigest == "" ||
 		a.LicenseFile == "" || a.MachineFile == "":
-		return fmt.Errorf("%w: the bundle lacks a required attribute", ErrInvalidPayload)
+		return bundleInvalid("the bundle lacks a required attribute")
 	}
 	return nil
 }
