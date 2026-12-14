@@ -16,6 +16,7 @@ import (
 // after the n-th Load has returned, and when a lock is requested.
 type hookBackend struct {
 	afterLoad func(n int32)
+	onLock    func()
 	tamga.MemoryStateBackend
 	hookMu      sync.Mutex
 	hideFromNth int32 // from this Load on, report the record as missing (0: never)
@@ -53,7 +54,19 @@ func (b *hookBackend) Store(data []byte) error {
 	return b.MemoryStateBackend.Store(data)
 }
 
+func (b *hookBackend) setOnLock(hook func()) {
+	b.hookMu.Lock()
+	defer b.hookMu.Unlock()
+	b.onLock = hook
+}
+
 func (b *hookBackend) LockState() (func(), error) {
+	b.hookMu.Lock()
+	hook := b.onLock
+	b.hookMu.Unlock()
+	if hook != nil {
+		hook() // runs before this call holds the lock, as another process's work would
+	}
 	unlock, err := b.MemoryStateBackend.LockState()
 	if err != nil {
 		return nil, err
@@ -266,5 +279,54 @@ func TestOffline_VerifyInstalledReportsABundleRenewedMeanwhile(t *testing.T) {
 	}
 	if got.Bundle.JTI != renewed.Bundle.JTI || got.Bundle.JTI == old.Bundle.JTI {
 		t.Fatalf("reported jti %s, want the renewed %s (not the old %s)", got.Bundle.JTI, renewed.Bundle.JTI, old.Bundle.JTI)
+	}
+}
+
+// A36c: nothing that holds the state lock or the activator's mutex may take it
+// again. A stale (over a week) receipt plus a second activator that hands a
+// seat back while the first one is taking the lock must not hang either call;
+// the bound makes the test fail instead of hanging.
+func TestOffline_ReceiptCallsNeverTakeTheirLockTwice(t *testing.T) {
+	const day = int64(24 * 3600)
+	calls := map[string]func(a *tamga.OfflineActivator) error{
+		"CreateDeactivationReceipt": func(a *tamga.OfflineActivator) error { _, err := a.CreateDeactivationReceipt(); return err },
+		"PendingReceipts":           func(a *tamga.OfflineActivator) error { _, err := a.PendingReceipts(); return err },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			hb := &hookBackend{}
+			h := newHarness(t, func(c *tamga.OfflineConfig) { c.State = hb })
+			h.install()
+			if _, err := h.act.CreateDeactivationReceipt(); err != nil { // a receipt that will go stale
+				t.Fatal(err)
+			}
+			h.install() // the seat is taken again
+			second := h.other()
+			h.now.Store(t0 + 8*day)
+
+			var fired atomic.Bool // not sync.Once: the second activator's own lock call re-enters the hook
+			hb.setOnLock(func() {
+				if fired.Swap(true) {
+					return
+				}
+				if _, err := second.CreateDeactivationReceipt(); err != nil {
+					t.Errorf("the second activator's hand-back: %v", err)
+				}
+			})
+			done := make(chan error, 1)
+			go func() { done <- call(h.act) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not return within 2 s: a lock is taken twice", name)
+			}
+			hb.setOnLock(nil)
+			if list, err := h.act.PendingReceipts(); err != nil || len(list) != 2 {
+				t.Fatalf("receipts afterwards = %+v, %v; want both", list, err)
+			}
+		})
 	}
 }
