@@ -935,7 +935,9 @@ followed through a symlink, and must be a regular file; waiting for it gives up 
 file system that cannot lock (some network shares) is an error, not a silent no-op. Calls that change
 nothing (`PendingReceipts` with nothing stale, `DiscardPending` with nothing pending, a
 `ClearDeactivationReceipt` that matches nothing) never create the directory or the lock file, so they work
-on a read-only store. On platforms without file locks (solaris, aix, wasm, plan9) the file backend keeps
+on a read-only store; and if the store cannot be locked at all (read-only directory, lock timeout, no
+lock support) `PendingReceipts` and a repeated `CreateDeactivationReceipt` still return the receipts,
+re-minted in memory with nothing persisted. On platforms without file locks (solaris, aix, wasm, plan9) the file backend keeps
 the one-activator-at-a-time rule. `StateLocker` is not reentrant and `Load`/`Store` run under it; a
 backend that wraps another must forward `LockState`, and a custom `Store` must be atomic. A custom backend
 without `StateLocker` is only as safe as one activator at a time.

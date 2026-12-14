@@ -2,6 +2,7 @@ package tamga_test
 
 import (
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -339,5 +340,71 @@ func TestOffline_AClockSetBackDoesNotReMintReceiptsOnEveryCall(t *testing.T) {
 	}
 	if h.backend.stores.Load() != writes {
 		t.Fatal("PendingReceipts wrote the record again")
+	}
+}
+
+// lockFailBackend is a memory store whose lock can be made unavailable, as on a
+// read-only directory, after a lock timeout or on a file system without locks.
+type lockFailBackend struct {
+	lockErr error
+	tamga.MemoryStateBackend
+	stores atomic.Int32
+}
+
+func (b *lockFailBackend) Store(data []byte) error {
+	b.stores.Add(1)
+	return b.MemoryStateBackend.Store(data)
+}
+
+func (b *lockFailBackend) LockState() (func(), error) {
+	if b.lockErr != nil {
+		return nil, b.lockErr
+	}
+	return b.MemoryStateBackend.LockState()
+}
+
+// A36b: when the store cannot be locked, listing and re-showing receipts still
+// work: they are re-minted in memory and nothing is persisted. Writing a new
+// receipt needs the lock and reports its error.
+func TestOffline_ReceiptsAreShownWhenTheStateLockCannotBeTaken(t *testing.T) {
+	const day = int64(24 * 3600)
+	lockErr := errors.New("tamga: lock offline state: read-only file system")
+	be := &lockFailBackend{}
+	h := newHarness(t, func(c *tamga.OfflineConfig) { c.State = be })
+	h.install()
+	first, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 8*day) // the receipt is stale
+	be.lockErr = lockErr
+	stores := be.stores.Load()
+
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].Request.Text == first.Text || list[0].Created != t0+8*day {
+		t.Fatalf("PendingReceipts without a lock = %+v, %v; want the receipt, re-minted", list, err)
+	}
+	shown, err := h.act.CreateDeactivationReceipt()
+	if err != nil || shown.Text == first.Text {
+		t.Fatalf("CreateDeactivationReceipt re-showing without a lock = %v, %v", shown, err)
+	}
+	if be.stores.Load() != stores {
+		t.Fatal("something was persisted although the lock could not be taken")
+	}
+	be.lockErr = nil
+	if st, _ := h.act.PendingReceipts(); len(st) != 1 || st[0].Created != t0+8*day {
+		t.Fatalf("after the lock came back: %+v", st)
+	}
+
+	// Creating a receipt writes: with the lock unavailable it fails with that error.
+	be2 := &lockFailBackend{}
+	h2 := newHarness(t, func(c *tamga.OfflineConfig) { c.State = be2 })
+	h2.install()
+	be2.lockErr = lockErr
+	if _, err := h2.act.CreateDeactivationReceipt(); !errors.Is(err, lockErr) {
+		t.Fatalf("CreateDeactivationReceipt needing a write = %v, want the lock error", err)
+	}
+	if _, err := h2.act.VerifyInstalled(); err != nil {
+		t.Fatalf("the licence must stay installed: %v", err)
 	}
 }

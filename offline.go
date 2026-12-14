@@ -356,19 +356,19 @@ const receiptRemintAge = 7 * 24 * 3600
 // receipt would leave its seat taken.
 func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	sys := a.clock() // the one clock read of this call
-	unlock, err := a.beginWhen(func(st offlineState) bool {
+	unlock, locked, _ := a.beginBestEffort(func(st offlineState) bool {
 		now := a.receiptNow(st, sys)
 		return slices.ContainsFunc(st.Receipts, func(r offlineReceipt) bool { return receiptIsStale(r, now) })
 	})
-	if err != nil {
-		return nil, err
-	}
 	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
 	}
-	st, err = a.remintStaleReceipts(st, sys)
+	// A store that cannot be locked (read-only, timed out, no lock support)
+	// must not hide the receipts that free a seat: they are re-minted in
+	// memory and nothing is persisted.
+	st, err = a.remintStaleReceipts(st, sys, locked)
 	if err != nil {
 		return nil, err
 	}
@@ -401,7 +401,7 @@ func receiptIsStale(r offlineReceipt, now int64) bool {
 // receiptRemintAge, or dated ahead of the trusted time, by a fresh one for the
 // same jti, licence and machine, and stores the record when anything changed.
 // A record that cannot be stored does not fail it: every receipt stays listable. The caller holds a.mu.
-func (a *OfflineActivator) remintStaleReceipts(st offlineState, sys int64) (offlineState, error) {
+func (a *OfflineActivator) remintStaleReceipts(st offlineState, sys int64, persist bool) (offlineState, error) {
 	now := a.receiptNow(st, sys)
 	receipts := slices.Clone(st.Receipts)
 	changed := false
@@ -427,7 +427,9 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState, sys int64) (offl
 	st.HighWater = max(st.HighWater, now)
 	// A failed write is not fatal: the caller still gets the re-minted text
 	// from st, and the next call mints again.
-	_ = a.save(st, false)
+	if persist {
+		_ = a.save(st, false)
+	}
 	return st, nil
 }
 
@@ -555,19 +557,20 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 // receipt either it is ErrStateMissing. A renewal still pending is dropped,
 // since nothing is left to renew.
 func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) {
-	unlock, err := a.begin()
-	if err != nil {
-		return nil, err
-	}
+	unlock, locked, lockErr := a.beginBestEffort(func(offlineState) bool { return true })
 	defer unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
 	}
+	if !locked && (st.Installed != nil || len(st.Receipts) == 0) {
+		// Writing a new receipt needs the lock; only showing one again does not.
+		return nil, lockErr
+	}
 	inst := st.Installed
 	if inst == nil {
 		if len(st.Receipts) > 0 {
-			if st, err = a.remintStaleReceipts(st, a.clock()); err != nil {
+			if st, err = a.remintStaleReceipts(st, a.clock(), locked); err != nil {
 				return nil, err
 			}
 			return a.showAgain(OfflineDeactivate, st.Receipts[len(st.Receipts)-1].Text)
@@ -604,6 +607,18 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 // record happens under it so another activator's update is never lost.
 func (a *OfflineActivator) begin() (func(), error) {
 	return a.beginWhen(func(offlineState) bool { return true })
+}
+
+// beginBestEffort is beginWhen for a call that can still answer from the record
+// when the store cannot be locked: it then holds only the activator's mutex,
+// reports locked=false with the lock error, and the caller must persist nothing.
+func (a *OfflineActivator) beginBestEffort(writes func(offlineState) bool) (unlock func(), locked bool, lockErr error) {
+	unlock, err := a.beginWhen(writes)
+	if err != nil {
+		a.mu.Lock()
+		return a.mu.Unlock, false, err
+	}
+	return unlock, true, nil
 }
 
 // beginWhen is begin for a call that writes only sometimes: the store's lock
