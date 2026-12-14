@@ -873,13 +873,16 @@ bundle are refused with `ErrOfflineAlreadyInstalled` (renew or deactivate first)
 silently stranded. `DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one; a request
 also stops being answerable 30 days after it was created, and a bundle issued more than 5 minutes
 before its request is refused as not an answer to it.
-`CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the
+A request made while the clock ran more than 5 minutes ahead is treated as expired, so a wrong
+clock cannot leave a request nobody can answer. `CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the
 receipt that frees the seat once the customer submits it. Receipts are kept apart from the pending
 request, **one per deactivated bundle** (deactivate, activate again, deactivate again leaves two,
 because replacing an undelivered receipt would strand its seat). `PendingReceipts()` lists them
 after a restart (oldest first, each with the `JTI` of its bundle), a new activation does not touch
 them, and only `ClearDeactivationReceipt(jti)` forgets one (call it once the page confirmed that
-seat is free). With nothing installed, `CreateDeactivationReceipt()` shows the latest receipt again;
+seat is free). A receipt older than 7 days is re-minted when you list or re-show it (fresh nonce and
+time, same `JTI`; `OfflineReceipt.Created` says when), because the server refuses a request older
+than 30 days. With nothing installed, `CreateDeactivationReceipt()` shows the latest receipt again;
 at most 16 may wait, and a 17th deactivation fails with `ErrOfflineReceiptLimit` and leaves the
 installed bundle alone. `Status()` says whether nothing, a request, a bundle or a deactivation is
 outstanding, and whether a receipt is still owed (`ReceiptOutstanding`).
@@ -906,17 +909,22 @@ machine. A damaged record is `ErrStateTampered`, a missing one `ErrStateMissing`
 new `CreateRequest(tamga.OfflineActivate, ...)` (the only call that starts over a damaged record,
 and it is the same as deleting the file: the time mark, the revoked-bundle list and every owed
 receipt are lost, so a lost receipt's seat has to be freed by the vendor in the console), and the
-server reuses the machine's seat. The default `FileStateBackend` writes atomically (file 0600, directory
+server reuses the machine's seat. **A wrong licence key looks exactly like damage**: the record
+cannot be opened, which is `ErrStateTampered`, so a mis-set key followed by a new activation request
+silently drops the receipts and the revoked-bundle list. Check the key before you recover. The default `FileStateBackend` writes atomically (file 0600, directory
 0700, created on the first write) in the platform's data directory (`DefaultOfflineStateDir`; on iOS
-and Android pass a directory). It refuses a symlinked or oversize (over 2 MiB) state file. To keep it somewhere else, for
+and Android pass a directory). It refuses a symlink, a directory, a named pipe or any other non-regular file, and an oversize (over
+2 MiB) one, judged on the opened handle; a file replaced by another process's write is not damage. To keep it somewhere else, for
 example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
 and set `OfflineConfig.State`. Calls inside one process are serialised; two processes sharing one
 store are not coordinated.
 
-**Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, about 4 ms
-on a laptop (three ML-DSA-87 verifications and two AES-GCM decryptions; see
-`BenchmarkOffline_VerifyInstalled`). Call it at start-up and before a gated feature, not per
-request, and keep the result in your application until `Bundle.ExpiresAt`.
+**Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, a few
+milliseconds, depending on the hardware (three ML-DSA-87 verifications and two AES-GCM decryptions;
+see `BenchmarkOffline_VerifyInstalled`). Call it at start-up and before a gated feature, not per
+request. If you keep the result in your application until `Bundle.ExpiresAt`, drop it when you
+deactivate, and remember that the clock-rollback check only runs inside `VerifyInstalled`: a cached
+result is not re-checked against a clock that was moved back.
 
 **Order of checks on import.** The bundle's signature (ML-DSA-87, context `tamga/offline-bundle/v1`)
 is verified against your compiled-in keys before anything inside is decoded; only a key the set
