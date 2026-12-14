@@ -244,3 +244,30 @@ func TestOffline_TheInstalledBundleIsStoredCanonically(t *testing.T) {
 		t.Fatalf("the canonical copy must verify: %v", err)
 	}
 }
+
+// A37: after a valid signature, an unknown kind or another account or product
+// is OFFLINE_BUNDLE_INVALID; the more specific error may stay if it is also
+// matched by errors.Is(err, ErrOfflineBundleInvalid).
+func TestOffline_APayloadForAnotherAccountProductOrKindIsABundleError(t *testing.T) {
+	cases := map[string]struct {
+		mod      func(*tamgatest.OfflineBundleSpec)
+		specific error
+	}{
+		"account": {func(s *tamgatest.OfflineBundleSpec) { s.AccountID = otherUUID }, tamga.ErrInvalidPayload},
+		"product": {func(s *tamgatest.OfflineBundleSpec) { s.ProductID = otherUUID }, tamga.ErrProductMismatch},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			_, err := h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate), c.mod))
+			wantErr(t, err, tamga.ErrOfflineBundleInvalid)
+			wantErr(t, err, c.specific)
+		})
+	}
+	t.Run("kind", func(t *testing.T) {
+		h := newHarness(t)
+		b := h.mutate(h.bundle(h.request(tamga.OfflineActivate)), func(p map[string]any) { attrs(p)["kind"] = "teleport" })
+		_, err := h.act.ImportBundle(b)
+		wantErr(t, err, tamga.ErrOfflineBundleInvalid)
+	})
+}

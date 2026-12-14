@@ -32,10 +32,10 @@ type VerifiedOffline struct {
 func (a *OfflineActivator) checkAgainstConfig(p *offlineBundlePayload) error {
 	at := p.Data.Attributes
 	if !constantTimeEqual(at.AccountID, a.cfg.AccountID) {
-		return fmt.Errorf("%w: the bundle belongs to another account", ErrInvalidPayload)
+		return fmt.Errorf("%w: the bundle belongs to another account (%w)", ErrOfflineBundleInvalid, ErrInvalidPayload)
 	}
 	if !constantTimeEqual(at.ProductID, a.cfg.ProductID) {
-		return ErrProductMismatch
+		return fmt.Errorf("%w: the bundle belongs to another product (%w)", ErrOfflineBundleInvalid, ErrProductMismatch)
 	}
 	if !constantTimeEqual(at.Fingerprint, a.value) {
 		return ErrFingerprintMismatch
