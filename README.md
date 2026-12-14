@@ -968,6 +968,28 @@ digest, constant time: `ErrOfflineNoPendingRequest`, `ErrOfflineNonceMismatch`),
 newer than the installed bundle (`ErrOfflineBundleOutdated`), the time, and last the file pair
 with encryption required.
 
+**Errors and recovery.** The first two columns say where the code comes from: the offline activation
+page / server (a `422` code shown to the customer), or this SDK (a sentinel for `errors.Is`).
+
+| Code | From | What happened | What to do |
+|---|---|---|---|
+| `OFFLINE_REQUEST_EXPIRED` | page / server | the request is more than 30 days old | `DiscardPending()` if it still waits, then `CreateRequest` again |
+| `OFFLINE_REPLAY_EXPIRED` | page / server, or an import of a bundle that has already expired (`*ExpiredError`) | the request was already answered and the bundle issued for it has expired | `DiscardPending()`, then create a **new** request and fetch a new bundle |
+| `FILE_NOT_YET_VALID` (`ErrFileNotYetValid`) | SDK | the device clock is more than 60 seconds behind real time, so a freshly issued bundle looks issued in the future | fix the device clock, then import the same bundle again (a replay returns the same bundle) |
+| `OFFLINE_RECEIPT_LIMIT` (`ErrOfflineReceiptLimit`) | SDK | 16 deactivation receipts are waiting | submit them, then `ClearDeactivationReceipt(jti)` each one |
+| `TRANSFER_LIMIT_EXCEEDED` | page / server, and the online `DeleteMachine` | the policy's `max_transfers_per_year` is reached | not retryable; see below |
+
+A receipt the server answers with `404` (the seat is already gone) or with a non-retryable `4xx` can
+never succeed. Call `ClearDeactivationReceipt(jti)` on it: it forgets a receipt whatever the server
+said, and an uncleared one keeps counting toward the 16-receipt cap (`OFFLINE_RECEIPT_LIMIT`).
+
+**Online deactivation can be refused too.** `Client.DeleteMachine` made with a licence key can
+return `422 TRANSFER_LIMIT_EXCEEDED` when the policy's yearly seat-transfer limit is used up (`0`
+refuses every licence-key deactivation). It arrives as an `*APIError`, never swallowed: match it with
+`errors.As(err, &apiErr)` and `apiErr.Err.Code == "TRANSFER_LIMIT_EXCEEDED"`. The rollback inside
+`ActivateMachine` is not charged by the server (a machine that was never used and is minutes old),
+and if that rollback delete fails the error is carried in `ActivationRejectedError.RollbackErr`.
+
 **What this does not protect against.** Say it to your customers in plain words:
 
 - **The sealed state stops third parties and casual edits, not the licence holder.** The holder has

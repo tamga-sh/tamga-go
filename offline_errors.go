@@ -49,7 +49,9 @@ var (
 	ErrOfflineAlreadyInstalled = errors.New("tamga: OFFLINE_ALREADY_INSTALLED: a bundle is already installed; renew or deactivate it first")
 	// ErrOfflineReceiptLimit: 16 deactivation receipts are already waiting to be
 	// delivered. The installed bundle is untouched; clear a delivered receipt
-	// (ClearDeactivationReceipt) and deactivate again.
+	// (ClearDeactivationReceipt) and deactivate again. A receipt the server
+	// answered with 404 (the seat is already gone) or a non-retryable 4xx can
+	// never succeed: clear it too, or it keeps counting toward the cap.
 	ErrOfflineReceiptLimit = errors.New("tamga: OFFLINE_RECEIPT_LIMIT: too many undelivered deactivation receipts")
 	// ErrOfflineRequestTooLarge: the request text would exceed the 1536-byte
 	// limit of the tor1 format.

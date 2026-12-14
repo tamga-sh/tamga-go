@@ -309,6 +309,11 @@ func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 
 // DiscardPending drops the waiting activation or renewal request, so that the
 // next CreateRequest makes a new one. It does nothing when none is waiting.
+//
+// It is the first step of the recovery from OFFLINE_REPLAY_EXPIRED (the page
+// answered that the bundle already issued for the request has expired) and from
+// an import that fails because the bundle has already expired: discard, create
+// a new request, fetch a new bundle.
 func (a *OfflineActivator) DiscardPending() error {
 	unlock, err := a.beginWhen(func(st offlineState) bool { return st.Pending != nil })
 	if err != nil {
@@ -483,8 +488,9 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 // seat is never silently stranded. Deactivation has its own call,
 // CreateDeactivationReceipt.
 //
-// Outstanding deactivation receipts are never touched, so a device can
-// activate again while an old seat is still being released.
+// Creating a request never touches an outstanding deactivation receipt, so a
+// device can ask to activate again while an old seat is still being released.
+// Importing the answering bundle voids the receipts of that bundle's machine.
 //
 // Activation can start from a damaged state record (ErrStateTampered): that is
 // the recovery path. It starts from an empty record, exactly as if the file had
