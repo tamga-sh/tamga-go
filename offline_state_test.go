@@ -3,6 +3,7 @@ package tamga
 import (
 	"bytes"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -205,10 +206,17 @@ func TestFileStateBackend_Errors(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewFileStateBackend(filepath.Join(file, "sub")); err == nil {
-		t.Fatal("a directory below a regular file was accepted")
+	below, err := NewFileStateBackend(filepath.Join(file, "sub"))
+	if err != nil {
+		t.Fatalf("the constructor must not touch the disk: %v", err)
+	}
+	if err := below.Store([]byte("x")); err == nil {
+		t.Fatal("a directory below a regular file was accepted by Store")
 	}
 	fb, _ := NewFileStateBackend(t.TempDir())
+	if err := os.MkdirAll(fb.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(filepath.Join(fb.dir, offlineStateFileName), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -263,5 +271,25 @@ func TestDefaultOfflineStateDir_PerPlatform(t *testing.T) {
 	}
 	if got, err := DefaultOfflineStateDir(testAcct, testProd); runtime.GOOS != "ios" && runtime.GOOS != "android" && (err != nil || !strings.HasSuffix(got, sub)) {
 		t.Errorf("DefaultOfflineStateDir = %q, %v", got, err)
+	}
+}
+
+func TestFileStateBackend_DirectoryIsCreatedLazilyByStore(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "x", "y")
+	fb, err := NewFileStateBackend(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("constructor created the directory: %v", err)
+	}
+	if _, found, err := fb.Load(); found || err != nil {
+		t.Fatalf("load from a missing directory = %v, %v", found, err)
+	}
+	if err := fb.Store([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, _ := fb.Load(); !found || string(got) != "a" {
+		t.Fatalf("load = %q %v", got, found)
 	}
 }

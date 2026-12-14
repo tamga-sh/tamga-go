@@ -563,35 +563,39 @@ func TestOffline_RollbackBlocksImportToo(t *testing.T) {
 	wantErr(t, err, tamga.ErrClockRollback)
 }
 
-func TestOffline_RollbackToleranceOption(t *testing.T) {
+func TestOffline_RollbackToleranceField(t *testing.T) {
 	for _, tc := range []struct {
 		tol    time.Duration
 		behind int64
 		ok     bool
-	}{{0, 0, true}, {0, 1, false}, {3600 * time.Second, 3600, true}, {3600 * time.Second, 3601, false}} {
-		h := newHarness(t)
-		a, err := tamga.NewOfflineActivator(h.cfg, tamga.WithRollbackTolerance(tc.tol))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req, _ := a.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{})
-		if _, err = a.ImportBundle(h.bundle(req, longLived)); err != nil {
-			t.Fatal(err)
-		}
+	}{{time.Second, 1, true}, {time.Second, 2, false}, {3600 * time.Second, 3600, true}, {3600 * time.Second, 3601, false}, {0, 300, true}, {0, 301, false}} {
+		h := newHarness(t, func(c *tamga.OfflineConfig) { c.RollbackTolerance = tc.tol })
+		h.install(longLived)
 		h.now.Store(t0 + 10_000)
-		if _, err = a.VerifyInstalled(); err != nil {
+		if _, err := h.act.VerifyInstalled(); err != nil {
 			t.Fatal(err)
 		}
 		h.now.Store(t0 + 10_000 - tc.behind)
-		_, err = a.VerifyInstalled()
+		_, err := h.act.VerifyInstalled()
 		if tc.ok == errors.Is(err, tamga.ErrClockRollback) {
 			t.Errorf("tolerance %s, %d s behind: err = %v", tc.tol, tc.behind, err)
 		}
 	}
 	for _, bad := range []time.Duration{-1, 3601 * time.Second} {
-		if _, err := tamga.NewOfflineActivator(newHarness(t).cfg, tamga.WithRollbackTolerance(bad)); !errors.Is(err, tamga.ErrOfflineConfig) {
+		cfg := newHarness(t).cfg
+		cfg.RollbackTolerance = bad
+		if _, err := tamga.NewOfflineActivator(cfg); !errors.Is(err, tamga.ErrOfflineConfig) {
 			t.Errorf("tolerance %s accepted: %v", bad, err)
 		}
+	}
+}
+
+func TestOffline_ConstructorCopiesThePolicyList(t *testing.T) {
+	ids := []string{tamgatest.DefaultPolicyID}
+	h := newHarness(t, func(c *tamga.OfflineConfig) { c.PolicyIDs = ids })
+	ids[0] = otherUUID
+	if _, err := h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate))); err != nil {
+		t.Fatalf("a caller edit of its slice changed the activator's policy set: %v", err)
 	}
 }
 

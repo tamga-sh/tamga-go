@@ -871,7 +871,7 @@ its state: it rises to a bundle's `iat` on import and to the system time on ever
 `VerifyInstalled` (written at most once a minute). `TrustedNow()` is the later of the system clock
 and that mark, and it is the clock for every expiry check, so setting the clock back no longer
 extends an offline licence. A clock more than 5 minutes behind the mark
-(`WithRollbackTolerance`, 0 to 1 hour) is `ErrClockRollback`; forward jumps are allowed. Pass your
+(`OfflineConfig.RollbackTolerance`, up to 1 hour) is `ErrClockRollback`; forward jumps are allowed. Pass your
 own `Clock` in `OfflineConfig` for tests.
 
 **State.** One sealed record per (account, product): AES-256-GCM under a key derived from the licence

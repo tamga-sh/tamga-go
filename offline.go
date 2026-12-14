@@ -3,6 +3,7 @@ package tamga
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -11,7 +12,7 @@ const (
 	// DefaultRollbackTolerance is how far behind its highest seen time the
 	// system clock may be before OfflineActivator reports ErrClockRollback.
 	DefaultRollbackTolerance = 300 * time.Second
-	// MaxRollbackTolerance is the largest tolerance WithRollbackTolerance accepts.
+	// MaxRollbackTolerance is the largest OfflineConfig.RollbackTolerance accepts.
 	MaxRollbackTolerance = 3600 * time.Second
 
 	// bundleIssuedSkewSeconds is how far ahead of the trusted time a bundle's
@@ -40,6 +41,10 @@ type OfflineConfig struct {
 	// Clock returns the system time in Unix seconds. Nil means time.Now. It is
 	// the one clock of the activator and also drives file expiry checks.
 	Clock func() int64
+	// RollbackTolerance is how far the system clock may fall behind the highest
+	// time already seen before ErrClockRollback. Zero means
+	// DefaultRollbackTolerance; the largest allowed is MaxRollbackTolerance.
+	RollbackTolerance time.Duration
 	// AccountID and ProductID are the account and product this application
 	// belongs to, as lower-case canonical UUIDs.
 	AccountID string
@@ -55,20 +60,6 @@ type OfflineConfig struct {
 	PageBaseURL string
 	// PolicyIDs, when set, restricts the bundle's files to these policies.
 	PolicyIDs []string
-}
-
-// OfflineOption adjusts an OfflineActivator.
-type OfflineOption func(*offlineSettings)
-
-type offlineSettings struct {
-	tolerance time.Duration
-}
-
-// WithRollbackTolerance sets how far the system clock may fall behind the
-// highest time already seen before ErrClockRollback; 0 to MaxRollbackTolerance,
-// default DefaultRollbackTolerance.
-func WithRollbackTolerance(d time.Duration) OfflineOption {
-	return func(s *offlineSettings) { s.tolerance = d }
 }
 
 // OfflineActivator runs the offline (air-gapped) activation flow of one
@@ -93,14 +84,15 @@ type OfflineActivator struct {
 }
 
 // NewOfflineActivator validates cfg and returns an activator.
-func NewOfflineActivator(cfg OfflineConfig, opts ...OfflineOption) (*OfflineActivator, error) {
-	settings := offlineSettings{tolerance: DefaultRollbackTolerance}
-	for _, opt := range opts {
-		opt(&settings)
+func NewOfflineActivator(cfg OfflineConfig) (*OfflineActivator, error) {
+	tolerance := cfg.RollbackTolerance
+	if tolerance == 0 {
+		tolerance = DefaultRollbackTolerance
 	}
-	if settings.tolerance < 0 || settings.tolerance > MaxRollbackTolerance {
-		return nil, offlineConfigErr("the rollback tolerance must be 0 to %s", MaxRollbackTolerance)
+	if tolerance < 0 || tolerance > MaxRollbackTolerance {
+		return nil, offlineConfigErr("RollbackTolerance must be above 0 and at most %s", MaxRollbackTolerance)
 	}
+	cfg.PolicyIDs = slices.Clone(cfg.PolicyIDs)
 	if !isCanonicalUUID(cfg.AccountID) || !isCanonicalUUID(cfg.ProductID) {
 		return nil, offlineConfigErr("AccountID and ProductID must be lower-case canonical UUIDs")
 	}
@@ -129,7 +121,7 @@ func NewOfflineActivator(cfg OfflineConfig, opts ...OfflineOption) (*OfflineActi
 		cfg:       cfg,
 		state:     cfg.State,
 		clock:     cfg.Clock,
-		tolerance: int64(settings.tolerance / time.Second),
+		tolerance: int64(tolerance / time.Second),
 		value:     value, scheme: scheme, source: source,
 		sealer: offlineStateSealer{licenseKey: cfg.LicenseKey, accountID: cfg.AccountID, productID: cfg.ProductID, fingerprint: value},
 	}

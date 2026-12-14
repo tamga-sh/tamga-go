@@ -68,14 +68,11 @@ type FileStateBackend struct {
 	dir string
 }
 
-// NewFileStateBackend returns a backend that stores its record in dir,
-// creating the directory if needed.
+// NewFileStateBackend returns a backend that stores its record in dir. It
+// touches nothing on disk: the directory is created (0700) by the first Store.
 func NewFileStateBackend(dir string) (*FileStateBackend, error) {
 	if dir == "" {
 		return nil, offlineConfigErr("the state directory is empty")
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("tamga: offline state directory: %w", err)
 	}
 	return &FileStateBackend{dir: dir}, nil
 }
@@ -85,6 +82,9 @@ func (f *FileStateBackend) path() string { return filepath.Join(f.dir, offlineSt
 // Load implements StateBackend.
 func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	root, err := os.OpenRoot(f.dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
@@ -101,6 +101,9 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 
 // Store implements StateBackend.
 func (f *FileStateBackend) Store(data []byte) (err error) {
+	if err = os.MkdirAll(f.dir, 0o700); err != nil {
+		return fmt.Errorf("tamga: offline state directory: %w", err)
+	}
 	tmp, err := os.CreateTemp(f.dir, ".state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("tamga: write offline state: %w", err)
