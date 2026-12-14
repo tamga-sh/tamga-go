@@ -17,7 +17,7 @@ import (
 )
 
 // FIPS 204 context strings, one per signed format. One account key signs all
-// four, so the context is what stops a signature made for one format from
+// of them, so the context is what stops a signature made for one format from
 // verifying as another over the same bytes. A verifier picks the context from
 // what it set out to verify, never from anything inside the signed payload.
 const (
@@ -25,6 +25,9 @@ const (
 	ContextMachineFile        = "tamga/machine-file/v1"
 	ContextOfflineProof       = "tamga/offline-proof/v3"
 	ContextValidationResponse = "tamga/validation-response/v1"
+	// ContextOfflineBundle signs the envelope of a .tamga offline activation
+	// bundle (module 21). The two files inside keep their own contexts.
+	ContextOfflineBundle = "tamga/offline-bundle/v1"
 )
 
 const (

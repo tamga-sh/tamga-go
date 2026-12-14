@@ -15,7 +15,7 @@ import (
 // made for one format from verifying as another over the same bytes.
 type Context string
 
-// The four contexts Tamga signs with. They are wire contract: changing one
+// The five contexts Tamga signs with. They are wire contract: changing one
 // breaks every SDK.
 const (
 	// ContextLicenseFile signs a .lic certificate.
@@ -26,6 +26,8 @@ const (
 	ContextOfflineProof Context = internalcrypto.ContextOfflineProof
 	// ContextValidationResponse signs a validation response.
 	ContextValidationResponse Context = internalcrypto.ContextValidationResponse
+	// ContextOfflineBundle signs the envelope of a .tamga offline bundle.
+	ContextOfflineBundle Context = internalcrypto.ContextOfflineBundle
 )
 
 // SeedSize is the length in bytes of the FIPS 204 seed KeyFromSeed takes.

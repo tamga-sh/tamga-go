@@ -3,6 +3,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"testing"
 )
 
@@ -74,5 +75,27 @@ func TestAESGCM_RejectsWrongNonceLength(t *testing.T) {
 	}
 	if _, err := OpenAESGCM(key, []byte("short"), []byte("ciphertext-and-tag-stub-bytes!!")); err == nil {
 		t.Fatal("OpenAESGCM() succeeded with a short nonce, want an error")
+	}
+}
+
+func TestAESGCMWithAAD_RoundTripAndBinding(t *testing.T) {
+	var key [32]byte
+	nonce := make([]byte, 12)
+	sealed, err := SealAESGCMWithAAD(key, nonce, []byte("hello"), []byte("aad"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenAESGCMWithAAD(key, nonce, sealed, []byte("aad"))
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("open = %q, %v", got, err)
+	}
+	if _, err := OpenAESGCMWithAAD(key, nonce, sealed, []byte("other")); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("wrong aad error = %v, want ErrDecryptionFailed", err)
+	}
+	if _, err := SealAESGCMWithAAD(key, nonce[:5], []byte("x"), nil); err == nil {
+		t.Fatal("short nonce accepted by Seal")
+	}
+	if _, err := OpenAESGCMWithAAD(key, nonce[:5], sealed, nil); err == nil {
+		t.Fatal("short nonce accepted by Open")
 	}
 }

@@ -99,3 +99,37 @@ func mustHexDecode(t *testing.T, s string) []byte {
 	}
 	return b
 }
+
+func TestDeriveOfflineStateKey_MatchesAnIndependentHKDF(t *testing.T) {
+	got, err := DeriveOfflineStateKey("lk", "acct", "prod", "fp")
+	if err != nil {
+		t.Fatalf("DeriveOfflineStateKey() error = %v", err)
+	}
+	var want [32]byte
+	r := hkdf.New(sha256.New, []byte("lk"), []byte("tamga:offline-state-v1"), []byte("acct\x00prod\x00fp"))
+	if _, err := io.ReadFull(r, want[:]); err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("got %x, want %x", got, want)
+	}
+}
+
+func TestDeriveOfflineStateKey_EveryInputChangesTheKey(t *testing.T) {
+	base, _ := DeriveOfflineStateKey("lk", "acct", "prod", "fp")
+	for name, args := range map[string][4]string{
+		"licence key": {"lk2", "acct", "prod", "fp"},
+		"account":     {"lk", "acct2", "prod", "fp"},
+		"product":     {"lk", "acct", "prod2", "fp"},
+		"fingerprint": {"lk", "acct", "prod", "fp2"},
+		"separator":   {"lk", "acct\x00prod", "", "fp"},
+	} {
+		got, err := DeriveOfflineStateKey(args[0], args[1], args[2], args[3])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == base {
+			t.Errorf("changing the %s did not change the key", name)
+		}
+	}
+}
