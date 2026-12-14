@@ -271,3 +271,43 @@ func TestOffline_APayloadForAnotherAccountProductOrKindIsABundleError(t *testing
 		wantErr(t, err, tamga.ErrOfflineBundleInvalid)
 	})
 }
+
+// A33: sig and enc must be canonical base64, so padding inside them (which
+// Go's decoder skips) can neither be stored nor grow the sealed record.
+func TestOffline_NonCanonicalSigAndEncAreRefused(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	good := h.bundle(req)
+	body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(good), "-----BEGIN TAMGA OFFLINE BUNDLE-----"), "-----END TAMGA OFFLINE BUNDLE-----"))
+	envJSON, _ := base64.StdEncoding.DecodeString(body)
+	var env struct{ Enc, Sig, Alg string }
+	if err := json.Unmarshal(envJSON, &env); err != nil {
+		t.Fatal(err)
+	}
+	wrap := func(enc, sig string) string {
+		b, err := tamgatest.WrapOfflineBundle(enc, sig, env.Alg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	t.Run("sig with line breaks", func(t *testing.T) {
+		padded := env.Sig[:100] + strings.Repeat("\n", 300_000) + env.Sig[100:]
+		_, err := h.act.ImportBundle(wrap(env.Enc, padded))
+		if err == nil || err.Error() != tamga.ErrOfflineBundleInvalid.Error() {
+			t.Fatalf("err = %v, want the bare bundle error", err)
+		}
+	})
+	t.Run("signed enc with line breaks", func(t *testing.T) {
+		enc := env.Enc[:100] + "\n" + env.Enc[100:]
+		sig, err := h.key.Sign([]byte(enc), tamgatest.ContextOfflineBundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = h.act.ImportBundle(wrap(enc, base64.StdEncoding.EncodeToString(sig)))
+		wantErr(t, err, tamga.ErrOfflineBundleInvalid)
+	})
+	if _, err := h.act.ImportBundle(good); err != nil {
+		t.Fatalf("the canonical bundle must still import: %v", err)
+	}
+}

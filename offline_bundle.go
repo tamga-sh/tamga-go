@@ -111,7 +111,10 @@ func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet, liveOnly bo
 		return nil, fmt.Errorf("%w: no ML-DSA-87 signing keys were supplied", ErrNoUsableSigningKey)
 	}
 	sig, err := base64.StdEncoding.DecodeString(env.Sig)
-	if err != nil || len(sig) != internalcrypto.MLDSA87SignatureSize {
+	// Go's decoder skips line breaks and accepts stray trailing bits: only the
+	// canonical text is accepted, so nothing can ride along inside the field.
+	if err != nil || len(sig) != internalcrypto.MLDSA87SignatureSize ||
+		base64.StdEncoding.EncodeToString(sig) != env.Sig {
 		return nil, ErrOfflineBundleInvalid
 	}
 	if !keys.verifyBundle([]byte(env.Enc), sig, liveOnly) {
@@ -120,6 +123,9 @@ func verifyOfflineEnvelope(env offlineEnvelope, keys *SigningKeySet, liveOnly bo
 	raw, err := base64.StdEncoding.DecodeString(env.Enc)
 	if err != nil {
 		return nil, bundleInvalid("the signed payload is not base64")
+	}
+	if base64.StdEncoding.EncodeToString(raw) != env.Enc {
+		return nil, bundleInvalid("the signed payload is not canonical base64")
 	}
 	var payload offlineBundlePayload
 	// Signed by the account, so a member added by a newer server is tolerated.
