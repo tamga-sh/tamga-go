@@ -1,6 +1,9 @@
 package tamga
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // OfflineBundleInfo is the verified envelope data of a bundle.
 type OfflineBundleInfo struct {
@@ -210,6 +213,23 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	verified, err := a.verifyInstalledOnce()
+	if errors.Is(err, errInstalledChanged) {
+		// Another activator renewed the bundle while this one was verified:
+		// verify what is installed now, once.
+		verified, err = a.verifyInstalledOnce()
+		if errors.Is(err, errInstalledChanged) {
+			return nil, fmt.Errorf("tamga: the installed bundle changed again while it was verified; call again: %w", err)
+		}
+	}
+	return verified, err
+}
+
+// errInstalledChanged says the record's installed bundle is no longer the one
+// a verification was about to report. It is internal: VerifyInstalled retries.
+var errInstalledChanged = errors.New("tamga: the installed bundle changed")
+
+func (a *OfflineActivator) verifyInstalledOnce() (*VerifiedOffline, error) {
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
@@ -252,7 +272,8 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 // a deactivation or renewal another activator stored meanwhile survives. The
 // fresh record is checked again for what the call is about to report: the
 // bundle that was verified must still be the installed one and must not have
-// been deactivated, or the call fails instead of reporting it valid. A record
+// been deactivated, or the call fails instead of reporting it valid (a bundle
+// replaced by a renewal is errInstalledChanged: the caller verifies again). A record
 // that vanished is never created here. The caller holds a.mu.
 func (a *OfflineActivator) raiseHighWater(sys int64, jti string) error {
 	if locker, ok := a.state.(StateLocker); ok {
@@ -273,7 +294,7 @@ func (a *OfflineActivator) raiseHighWater(sys int64, jti string) error {
 		return fmt.Errorf("%w: the installed bundle was removed while it was verified", ErrStateMissing)
 	}
 	if fresh.Installed.JTI != jti {
-		return fmt.Errorf("%w: the installed bundle was replaced while it was verified", ErrStateMissing)
+		return errInstalledChanged
 	}
 	// The stored mark is the truth: another activator's import may have lowered
 	// it on purpose, so this process's memo of an older, higher value is not
