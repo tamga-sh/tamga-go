@@ -12,7 +12,10 @@ const (
 	// DefaultRollbackTolerance is how far behind its highest seen time the
 	// system clock may be before OfflineActivator reports ErrClockRollback.
 	DefaultRollbackTolerance = 300 * time.Second
-	// MaxRollbackTolerance is the largest OfflineConfig.RollbackTolerance accepts.
+	// MinRollbackTolerance is the smallest OfflineConfig.RollbackTolerance:
+	// below a minute, ordinary clock adjustments would lock a device out.
+	MinRollbackTolerance = 60 * time.Second
+	// MaxRollbackTolerance is the largest OfflineConfig.RollbackTolerance.
 	MaxRollbackTolerance = 3600 * time.Second
 
 	// bundleIssuedSkewSeconds is how far ahead of the trusted time a bundle's
@@ -58,7 +61,8 @@ type OfflineConfig struct {
 	PolicyIDs []string
 	// RollbackTolerance is how far the system clock may fall behind the highest
 	// time already seen before ErrClockRollback. Zero means
-	// DefaultRollbackTolerance; the largest allowed is MaxRollbackTolerance.
+	// DefaultRollbackTolerance; otherwise it must lie between
+	// MinRollbackTolerance and MaxRollbackTolerance.
 	RollbackTolerance time.Duration
 }
 
@@ -89,8 +93,8 @@ func NewOfflineActivator(cfg OfflineConfig) (*OfflineActivator, error) {
 	if tolerance == 0 {
 		tolerance = DefaultRollbackTolerance
 	}
-	if tolerance < 0 || tolerance > MaxRollbackTolerance {
-		return nil, offlineConfigErr("RollbackTolerance must be above 0 and at most %s", MaxRollbackTolerance)
+	if tolerance < MinRollbackTolerance || tolerance > MaxRollbackTolerance {
+		return nil, offlineConfigErr("RollbackTolerance must be %s to %s", MinRollbackTolerance, MaxRollbackTolerance)
 	}
 	cfg.PolicyIDs = slices.Clone(cfg.PolicyIDs)
 	if !isCanonicalUUID(cfg.AccountID) || !isCanonicalUUID(cfg.ProductID) {
@@ -168,9 +172,13 @@ func (a *OfflineActivator) load() (offlineState, bool, error) {
 	return st, true, nil
 }
 
-func (a *OfflineActivator) save(st offlineState) error {
+// save stores st. The time mark only ever rises here, except when resetMark is
+// set (a successful import): then st.HighWater is stored as it is, even if lower.
+func (a *OfflineActivator) save(st offlineState, resetMark bool) error {
 	st.Writes++
-	st.HighWater = max(st.HighWater, a.memoHW)
+	if !resetMark {
+		st.HighWater = max(st.HighWater, a.memoHW)
+	}
 	blob, err := a.sealer.seal(st)
 	if err != nil {
 		return err
@@ -178,7 +186,11 @@ func (a *OfflineActivator) save(st offlineState) error {
 	if err := a.state.Store(blob); err != nil {
 		return fmt.Errorf("tamga: store offline state: %w", err)
 	}
-	a.memoHW = max(a.memoHW, st.HighWater)
+	if resetMark {
+		a.memoHW = st.HighWater
+	} else {
+		a.memoHW = max(a.memoHW, st.HighWater)
+	}
 	return nil
 }
 
@@ -310,7 +322,7 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 		return nil, err
 	}
 	st.Pending = &offlinePending{Kind: kind, Nonce: f.nonce, Digest: digest, Created: f.iat}
-	if err := a.save(st); err != nil {
+	if err := a.save(st, false); err != nil {
 		return nil, err
 	}
 	return req, nil
@@ -345,7 +357,7 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 	st = st.withTombstone(st.Installed.JTI)
 	st.Installed = nil
 	st.Pending = &offlinePending{Kind: OfflineDeactivate, Nonce: f.nonce, Digest: digest, Created: f.iat}
-	if err := a.save(st); err != nil {
+	if err := a.save(st, false); err != nil {
 		return nil, err
 	}
 	return req, nil

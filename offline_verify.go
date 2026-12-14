@@ -120,6 +120,10 @@ func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundl
 //
 // Only a live (non-retired) key of TrustedKeys may have signed the bundle; a
 // bundle already installed is later accepted from any key of the set.
+//
+// The time used is max(system clock, bundle iat) and the stored time mark is set
+// to it, even when that lowers it: importing a renewal is how a device recovers
+// from a clock that was once set far forward (ErrClockRollback on every start).
 func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, error) {
 	payload, err := a.openBundle(bundleText, true)
 	if err != nil {
@@ -154,13 +158,14 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 			return nil, ErrOfflineBundleOutdated
 		}
 	}
-	now, err := a.trustedNow(st)
-	if err != nil {
-		return nil, err
+	// A fresh server-signed bundle is the evidence for the time, so an import
+	// does not consult the stored mark: it is the way out of a stuck
+	// ErrClockRollback. A bundle issued ahead of the system clock is still refused.
+	sys := a.clock()
+	if payload.Meta.IAT > sys+bundleIssuedSkewSeconds {
+		return nil, fmt.Errorf("%w: the bundle was issued after the system time", ErrFileNotYetValid)
 	}
-	if payload.Meta.IAT > now+bundleIssuedSkewSeconds {
-		return nil, fmt.Errorf("%w: the bundle was issued after the trusted time", ErrFileNotYetValid)
-	}
+	now := max(sys, payload.Meta.IAT)
 	verified, err := a.verifyPair(payload, now)
 	if err != nil {
 		return nil, err
@@ -170,8 +175,8 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 		EXP: verified.Bundle.ExpiresAt, LicenseID: at.LicenseID, MachineID: at.MachineID,
 	}
 	st.Pending = nil
-	st.HighWater = max(st.HighWater, payload.Meta.IAT)
-	if err := a.save(st); err != nil {
+	st.HighWater = now
+	if err := a.save(st, true); err != nil {
 		return nil, err
 	}
 	return verified, nil
@@ -204,6 +209,9 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if err != nil {
 		return nil, err
 	}
+	if payload.Meta.IAT > now+bundleIssuedSkewSeconds {
+		return nil, fmt.Errorf("%w: the installed bundle was issued after the trusted time", ErrFileNotYetValid)
+	}
 	verified, err := a.verifyPair(payload, now)
 	if err != nil {
 		return nil, err
@@ -211,7 +219,7 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	sys := a.clock()
 	if sys-st.HighWater >= highWaterPersistSeconds {
 		st.HighWater = sys
-		if err := a.save(st); err != nil {
+		if err := a.save(st, false); err != nil {
 			return nil, err
 		}
 	} else {

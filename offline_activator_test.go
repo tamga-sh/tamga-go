@@ -548,19 +548,61 @@ func TestOffline_ClockRollback(t *testing.T) {
 	}
 }
 
-func TestOffline_RollbackBlocksImportToo(t *testing.T) {
+func TestOffline_ImportRecoversFromAStuckClockRollback(t *testing.T) {
 	h := newHarness(t)
 	h.install(longLived)
 	h.now.Store(t0 + 5000)
 	if _, err := h.act.VerifyInstalled(); err != nil {
 		t.Fatal(err)
 	}
-	req := h.request(tamga.OfflineRenew)
+	// The system clock was once set far forward and is correct again.
 	h.now.Store(t0 + 100)
-	_, err := h.act.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
-		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+200, 0), ExpiresAt: time.Unix(t0+9000, 0)}
-	}))
+	_, err := h.act.VerifyInstalled()
 	wantErr(t, err, tamga.ErrClockRollback)
+
+	req := h.request(tamga.OfflineRenew)
+	renewal := h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+150, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+	})
+	if _, err := h.act.ImportBundle(renewal); err != nil {
+		t.Fatalf("an import must not be blocked by the stored time mark: %v", err)
+	}
+	if _, err := h.act.VerifyInstalled(); err != nil {
+		t.Fatalf("after the import the device verifies again: %v", err)
+	}
+	if now, err := h.act.TrustedNow(); err != nil || now != t0+150 {
+		t.Fatalf("trusted now = %d, %v; the mark must have been set to max(system, iat) = %d", now, err, t0+150)
+	}
+}
+
+func TestOffline_ImportRefusesABundleIssuedAheadOfTheSystemClock(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	_, err := h.act.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+61, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+	}))
+	wantErr(t, err, tamga.ErrFileNotYetValid)
+}
+
+func TestOffline_VerifyInstalledRefusesABundleIssuedAheadOfTrustedTime(t *testing.T) {
+	h := newHarness(t)
+	h.now.Store(t0 + 1000)
+	req := h.request(tamga.OfflineActivate)
+	if _, err := h.act.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+		// Only the bundle's own iat is late: the files inside predate it, so the
+		// files' own validity check cannot be what rejects it.
+		files := tamgatest.Claims{IssuedAt: time.Unix(t0, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+1000, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+		s.License.Claims, s.Machine.Claims = files, files
+	})); err != nil {
+		t.Fatal(err)
+	}
+	// A record whose time mark was edited to zero while the clock reads earlier
+	// than the bundle's iat: only the iat check can notice that.
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) { m["high_water"] = float64(0) })
+	h.now.Store(t0 + 100)
+	_, err := h.other().VerifyInstalled()
+	wantErr(t, err, tamga.ErrFileNotYetValid)
 }
 
 func TestOffline_RollbackToleranceField(t *testing.T) {
@@ -568,7 +610,7 @@ func TestOffline_RollbackToleranceField(t *testing.T) {
 		tol    time.Duration
 		behind int64
 		ok     bool
-	}{{time.Second, 1, true}, {time.Second, 2, false}, {3600 * time.Second, 3600, true}, {3600 * time.Second, 3601, false}, {0, 300, true}, {0, 301, false}} {
+	}{{60 * time.Second, 60, true}, {60 * time.Second, 61, false}, {3600 * time.Second, 3600, true}, {3600 * time.Second, 3601, false}, {0, 300, true}, {0, 301, false}} {
 		h := newHarness(t, func(c *tamga.OfflineConfig) { c.RollbackTolerance = tc.tol })
 		h.install(longLived)
 		h.now.Store(t0 + 10_000)
@@ -581,7 +623,7 @@ func TestOffline_RollbackToleranceField(t *testing.T) {
 			t.Errorf("tolerance %s, %d s behind: err = %v", tc.tol, tc.behind, err)
 		}
 	}
-	for _, bad := range []time.Duration{-1, 3601 * time.Second} {
+	for _, bad := range []time.Duration{-1, time.Second, 59 * time.Second, 3601 * time.Second} {
 		cfg := newHarness(t).cfg
 		cfg.RollbackTolerance = bad
 		if _, err := tamga.NewOfflineActivator(cfg); !errors.Is(err, tamga.ErrOfflineConfig) {
