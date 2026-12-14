@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -160,13 +162,23 @@ func TestFinishOfflineRequest_TextDigestFileAndURL(t *testing.T) {
 }
 
 func TestFinishOfflineRequest_SizeLimit(t *testing.T) {
+	// Every member at its own limit is over the 1536-byte cap: the cap is the
+	// only thing that stops the sum.
 	f := goodFields()
-	f.machine.Name = strings.Repeat("x", 1200)
+	f.fingerprint = strings.Repeat("a", 255)
+	f.machine = OfflineMachineInfo{
+		Name: strings.Repeat("x", 255), Hostname: strings.Repeat("x", 255), Platform: strings.Repeat("x", 255),
+	}
 	if _, _, err := finishOfflineRequest(f, ""); !errors.Is(err, ErrOfflineRequestTooLarge) {
 		t.Fatalf("err = %v, want ErrOfflineRequestTooLarge", err)
 	}
 	// Largest text that still fits: binary-search the name length at the edge.
-	lo, hi := 0, 1200
+	// A fingerprint of control characters (six bytes each once escaped) puts
+	// the edge inside the name's own 255-byte range.
+	f = goodFields()
+	f.fingerprint = strings.Repeat("\x01", 60)
+	f.machine.Hostname = strings.Repeat("x", 255)
+	lo, hi := 0, 255
 	for lo < hi {
 		mid := (lo + hi + 1) / 2
 		f.machine.Name = strings.Repeat("x", mid)
@@ -176,10 +188,17 @@ func TestFinishOfflineRequest_SizeLimit(t *testing.T) {
 			hi = mid - 1
 		}
 	}
+	if lo == 0 || lo == 255 {
+		t.Fatalf("the edge search ended at %d: the test no longer straddles the cap", lo)
+	}
 	f.machine.Name = strings.Repeat("x", lo)
 	req, _, err := finishOfflineRequest(f, "")
 	if err != nil || len(req.Text) > 1536 || len(req.Text) < 1534 {
 		t.Fatalf("edge text length = %d, err = %v", len(req.Text), err)
+	}
+	f.machine.Name = strings.Repeat("x", lo+1)
+	if _, _, err = finishOfflineRequest(f, ""); !errors.Is(err, ErrOfflineRequestTooLarge) {
+		t.Fatalf("one byte over the edge: err = %v, want ErrOfflineRequestTooLarge", err)
 	}
 }
 
@@ -269,4 +288,104 @@ func TestEncodeOfflineRequest_TextMemberRules(t *testing.T) {
 	if _, err := f.encode(); !errors.Is(err, ErrOfflineConfig) {
 		t.Errorf("a 256-byte fingerprint: %v", err)
 	}
+}
+
+// A46: the builder refuses locally what the server would refuse at import, one
+// test per rule, with the boundary value accepted.
+
+func mustEncode(t *testing.T, f offlineRequestFields) {
+	t.Helper()
+	if _, err := f.encode(); err != nil {
+		t.Fatalf("a value at the limit must be accepted: %v", err)
+	}
+}
+
+func mustRefuse(t *testing.T, f offlineRequestFields, what string) {
+	t.Helper()
+	if _, err := f.encode(); !errors.Is(err, ErrOfflineConfig) {
+		t.Fatalf("%s: err = %v, want ErrOfflineConfig", what, err)
+	}
+}
+
+func TestEncodeOfflineRequest_FingerprintWithNULIsRefused(t *testing.T) {
+	f := goodFields()
+	f.fingerprint = "ab\x00cd"
+	mustRefuse(t, f, "a fingerprint with U+0000")
+	f.fingerprint = "ab\u0001cd" // every other character stays allowed
+	mustEncode(t, f)
+}
+
+func TestEncodeOfflineRequest_MachineTextOver255BytesIsRefused(t *testing.T) {
+	members := map[string]func(*offlineRequestFields, string){
+		"name":     func(f *offlineRequestFields, v string) { f.machine.Name = v },
+		"hostname": func(f *offlineRequestFields, v string) { f.machine.Hostname = v },
+		"platform": func(f *offlineRequestFields, v string) { f.machine.Platform = v },
+	}
+	for name, set := range members {
+		t.Run(name, func(t *testing.T) {
+			f := goodFields()
+			set(&f, strings.Repeat("a", 255))
+			mustEncode(t, f)
+			set(&f, strings.Repeat("a", 256))
+			mustRefuse(t, f, name+" of 256 bytes")
+			set(&f, strings.Repeat("\u00e9", 128)) // 256 bytes, 128 characters: bytes count, not characters
+			mustRefuse(t, f, name+" of 256 bytes in 128 characters")
+		})
+	}
+}
+
+func TestEncodeOfflineRequest_FingerprintMetaLabelOver64BytesIsRefused(t *testing.T) {
+	members := map[string]func(*offlineRequestFields, string){
+		"scheme": func(f *offlineRequestFields, v string) { f.scheme = v },
+		"source": func(f *offlineRequestFields, v string) { f.source = v },
+	}
+	for name, set := range members {
+		t.Run(name, func(t *testing.T) {
+			f := goodFields()
+			set(&f, strings.Repeat("a", 64))
+			mustEncode(t, f)
+			set(&f, strings.Repeat("a", 65))
+			mustRefuse(t, f, name+" of 65 bytes")
+		})
+	}
+}
+
+func TestEncodeOfflineRequest_FingerprintMetaLabelWithControlOrFormatCharIsRefused(t *testing.T) {
+	bad := map[string]string{
+		"control":             "a\x01b",
+		"newline":             "a\nb",
+		"DEL":                 "a\x7fb",
+		"bidi override":       "a\u202eb",
+		"zero width space":    "a\u200bb",
+		"BOM":                 "\ufeffa",
+		"line separator":      "a\u2028b",
+		"paragraph separator": "a\u2029b",
+		"whitespace only":     "  ",
+	}
+	members := map[string]func(*offlineRequestFields, string){
+		"scheme": func(f *offlineRequestFields, v string) { f.scheme = v },
+		"source": func(f *offlineRequestFields, v string) { f.source = v },
+	}
+	for name, set := range members {
+		for what, v := range bad {
+			f := goodFields()
+			set(&f, v)
+			mustRefuse(t, f, name+" with "+what)
+		}
+		f := goodFields()
+		set(&f, "tamga-hw-v1 \u00e9")
+		mustEncode(t, f)
+	}
+}
+
+func TestEncodeOfflineRequest_CoresOverInt32MaxIsRefused(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("int cannot exceed the i32 maximum on this platform")
+	}
+	f := goodFields()
+	f.machine.Cores = math.MaxInt32
+	mustEncode(t, f)
+	over := int64(math.MaxInt32) + 1
+	f.machine.Cores = int(over)
+	mustRefuse(t, f, "cores above the i32 maximum")
 }

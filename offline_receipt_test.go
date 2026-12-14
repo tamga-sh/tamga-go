@@ -2,6 +2,7 @@ package tamga_test
 
 import (
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -9,6 +10,12 @@ import (
 	tamga "github.com/tamga-sh/tamga-go"
 	"github.com/tamga-sh/tamga-go/tamgatest"
 )
+
+// asMachine makes a bundle answer for another machine, so its install does not
+// void the receipts of the machines installed before it.
+func asMachine(id string) func(*tamgatest.OfflineBundleSpec) {
+	return func(s *tamgatest.OfflineBundleSpec) { s.MachineID = id }
+}
 
 func TestOffline_DeactivationReceipt(t *testing.T) {
 	h := newHarness(t, func(c *tamga.OfflineConfig) { c.PageBaseURL = "https://c.example" })
@@ -49,8 +56,8 @@ func TestOffline_TheReceiptIsDurableAndClearedOnlyOnRequest(t *testing.T) {
 		list[0].LicenseID != first.Bundle.LicenseID || list[0].MachineID != first.Bundle.MachineID {
 		t.Fatalf("PendingReceipts after restart = %+v, %v", list, err)
 	}
-	// A new activation neither clears nor replaces the receipt.
-	if _, err = h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate))); err != nil {
+	// A new activation of another machine neither clears nor replaces the receipt.
+	if _, err = h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate), asMachine(otherMachineID))); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := h.act.Status(); !st.ReceiptOutstanding || st.State != tamga.OfflineInstalled {
@@ -83,7 +90,7 @@ func TestOffline_DeactivateActivateDeactivateYieldsTwoReceiptsAndNothingInstalle
 		t.Fatal(err)
 	}
 	h.now.Store(t0 + 10)
-	b2 := h.install(func(s *tamgatest.OfflineBundleSpec) {
+	b2 := h.install(asMachine(otherMachineID), func(s *tamgatest.OfflineBundleSpec) {
 		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+10, 0), ExpiresAt: time.Unix(t0+9000, 0)}
 	})
 	if b1.Bundle.JTI == b2.Bundle.JTI {
@@ -122,7 +129,7 @@ func TestOffline_TheSeventeenthReceiptIsRefusedAndLeavesTheBundleInstalled(t *te
 	h := newHarness(t)
 	for i := 0; i < 16; i++ {
 		h.now.Store(t0 + int64(i)*10)
-		h.install(func(s *tamgatest.OfflineBundleSpec) {
+		h.install(asMachine(fmt.Sprintf("01936f3e-0000-7000-8000-%012x", 0xf000+i)), func(s *tamgatest.OfflineBundleSpec) {
 			s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+int64(i)*10, 0), ExpiresAt: time.Unix(t0+100_000, 0)}
 		})
 		if _, err := h.act.CreateDeactivationReceipt(); err != nil {
@@ -130,7 +137,7 @@ func TestOffline_TheSeventeenthReceiptIsRefusedAndLeavesTheBundleInstalled(t *te
 		}
 	}
 	h.now.Store(t0 + 500)
-	installed := h.install(func(s *tamgatest.OfflineBundleSpec) {
+	installed := h.install(asMachine(otherMachineID), func(s *tamgatest.OfflineBundleSpec) {
 		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+500, 0), ExpiresAt: time.Unix(t0+100_000, 0)}
 	})
 	_, err := h.act.CreateDeactivationReceipt()
@@ -406,5 +413,64 @@ func TestOffline_ReceiptsAreShownWhenTheStateLockCannotBeTaken(t *testing.T) {
 	}
 	if _, err := h2.act.VerifyInstalled(); err != nil {
 		t.Fatalf("the licence must stay installed: %v", err)
+	}
+}
+
+const otherMachineID = "01936f3e-0000-7000-8000-00000000e002"
+
+// A receipt says "this device has disabled itself"; importing an activate bundle
+// for the same machine makes that false, so the receipt must not stay
+// submittable. A receipt of another machine is untouched.
+func TestOffline_ImportingAnActivateBundleVoidsThatMachinesReceipts(t *testing.T) {
+	h := newHarness(t)
+	first := h.install()
+	r1, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 10)
+	other := h.install(asMachine(otherMachineID))
+	if _, err = h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := h.act.PendingReceipts(); len(list) != 2 {
+		t.Fatalf("setup: want 2 receipts, got %+v", list)
+	}
+	h.now.Store(t0 + 20)
+	if _, err = h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate))); err != nil {
+		t.Fatal(err)
+	}
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].JTI != other.Bundle.JTI || list[0].MachineID != otherMachineID {
+		t.Fatalf("receipts after re-activating machine %s = %+v, %v (R1 %s must be gone)", first.Bundle.MachineID, list, err, r1.Text)
+	}
+	if st, _ := h.act.Status(); !st.ReceiptOutstanding {
+		t.Fatal("the other machine's receipt must stay outstanding")
+	}
+}
+
+// The renew path shares the write. A renew import for a machine that still has
+// a receipt on file (a record written before this rule) drops it too.
+func TestOffline_ImportingARenewBundleVoidsThatMachinesReceipts(t *testing.T) {
+	h := newHarness(t)
+	installed := h.install(longLived)
+	h.request(tamga.OfflineRenew)
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+		mk := func(jti, machine string) map[string]any {
+			return map[string]any{"jti": jti, "text": "tor1.AA", "license_id": installed.Bundle.LicenseID, "machine_id": machine, "created": t0}
+		}
+		m["receipts"] = []any{mk("old-same", installed.Bundle.MachineID), mk("old-other", otherMachineID)}
+	})
+	h.now.Store(t0 + 60)
+	req, err := h.act.PendingRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.act.ImportBundle(h.bundle(req)); err != nil {
+		t.Fatal(err)
+	}
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].JTI != "old-other" {
+		t.Fatalf("receipts after a renew import = %+v, %v", list, err)
 	}
 }

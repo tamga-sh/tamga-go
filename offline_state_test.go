@@ -615,3 +615,27 @@ func TestNewFileStateBackend_ResolvesARelativeDirectoryAtConstruction(t *testing
 		t.Fatalf("the record is not where the directory was resolved: %v", err)
 	}
 }
+
+// A43: each SDK names its own default file, so two SDKs sharing a host,
+// account and product never open each other's differently-shaped record. The
+// name is part of the cross-SDK contract; do not shorten or "tidy" it.
+func TestFileStateBackend_DefaultFileNameIsPinnedToThisSDK(t *testing.T) {
+	const want = "offline-state-go-v1.bin"
+	if offlineStateFileName != want {
+		t.Fatalf("default state file name = %q, want %q", offlineStateFileName, want)
+	}
+	dir := t.TempDir()
+	fb, err := NewFileStateBackend(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = fb.Store([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, want)); err != nil {
+		t.Fatalf("Store did not write %s: %v", want, err)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "offline-state.bin")); err == nil {
+		t.Fatal("the old shared name must not be written")
+	}
+}

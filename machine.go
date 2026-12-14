@@ -313,6 +313,12 @@ func (c *Client) CreateMachine(ctx context.Context, opts CreateMachineOptions) (
 }
 
 // DeleteMachine deletes a machine. DELETE /v1/accounts/{account_id}/machines/{id}.
+//
+// Made with a licence key this is an online deactivation, and the server can
+// refuse it with 422 TRANSFER_LIMIT_EXCEEDED when the policy's
+// max_transfers_per_year is used up (0 refuses every licence-key deactivation).
+// The error is returned as the *APIError it is, never swallowed: match it with
+// errors.As and Err.Code. Not retryable.
 func (c *Client) DeleteMachine(ctx context.Context, machineID string) error {
 	return doNoContent(ctx, c, "DELETE", fmt.Sprintf("/machines/%s", escapePathSegment(machineID)))
 }

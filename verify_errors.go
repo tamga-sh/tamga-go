@@ -28,7 +28,10 @@ var (
 	// ErrExpiryRequired: WithRequireExpiry was set and the file has no exp.
 	ErrExpiryRequired = errors.New("tamga: EXPIRY_REQUIRED: the file carries no expiry")
 	// ErrFileNotYetValid: the file's iat lies in the future beyond the clock
-	// skew tolerance — the signal of a rolled-back system clock.
+	// skew tolerance — the signal of a rolled-back system clock. From
+	// OfflineActivator.ImportBundle it means the device clock is more than 60
+	// seconds behind real time: fix the clock, then import the same bundle
+	// again (a replay of the request returns the same bundle).
 	ErrFileNotYetValid = errors.New("tamga: FILE_NOT_YET_VALID: the file was issued in the future")
 	// ErrEntitlementsMissing: a required entitlement code is not held.
 	ErrEntitlementsMissing = errors.New("tamga: ENTITLEMENTS_MISSING: a required entitlement is not held")

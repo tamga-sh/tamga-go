@@ -309,6 +309,11 @@ func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 
 // DiscardPending drops the waiting activation or renewal request, so that the
 // next CreateRequest makes a new one. It does nothing when none is waiting.
+//
+// It is the first step of the recovery from OFFLINE_REPLAY_EXPIRED (the page
+// answered that the bundle already issued for the request has expired) and from
+// an import that fails because the bundle has already expired: discard, create
+// a new request, fetch a new bundle.
 func (a *OfflineActivator) DiscardPending() error {
 	unlock, err := a.beginWhen(func(st offlineState) bool { return st.Pending != nil })
 	if err != nil {
@@ -483,8 +488,9 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 // seat is never silently stranded. Deactivation has its own call,
 // CreateDeactivationReceipt.
 //
-// Outstanding deactivation receipts are never touched, so a device can
-// activate again while an old seat is still being released.
+// Creating a request never touches an outstanding deactivation receipt, so a
+// device can ask to activate again while an old seat is still being released.
+// Importing the answering bundle voids the receipts of that bundle's machine.
 //
 // Activation can start from a damaged state record (ErrStateTampered): that is
 // the recovery path. It starts from an empty record, exactly as if the file had
@@ -549,9 +555,12 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 // activation page, which releases the seat.
 //
 // Receipts are a list, one per deactivated bundle, because replacing an
-// undelivered receipt would strand its seat: deactivate, activate again and
-// deactivate again gives two receipts, both in PendingReceipts, each until its
-// ClearDeactivationReceipt. At most 16 wait at once; one more is
+// undelivered receipt would strand its seat: two deactivations of different
+// machines give two receipts, both in PendingReceipts, each until its
+// ClearDeactivationReceipt. Importing an activate or renew bundle for a machine
+// voids that machine's receipts (the device has enabled itself again, so the
+// receipt's statement is false); another machine's receipts stay. At most 16
+// wait at once; one more is
 // ErrOfflineReceiptLimit and leaves the installed bundle alone. With nothing
 // installed the most recent outstanding receipt is returned again, and with no
 // receipt either it is ErrStateMissing. A renewal still pending is dropped,

@@ -16,7 +16,7 @@ import (
 const (
 	offlineBundlePEMHeader = "-----BEGIN TAMGA OFFLINE BUNDLE-----"
 	offlineBundlePEMFooter = "-----END TAMGA OFFLINE BUNDLE-----"
-	// maxOfflineBundleBytes bounds what is decoded. A real bundle is 25-30 KB;
+	// maxOfflineBundleBytes bounds what is decoded. A real bundle is about 46 KB;
 	// the cap only stops a hostile file from being buffered whole.
 	maxOfflineBundleBytes = 1 << 20
 	bundleTypeName        = "offline-bundles"

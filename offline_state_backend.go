@@ -15,7 +15,9 @@ import (
 	"time"
 )
 
-const offlineStateFileName = "offline-state.bin"
+// The name carries the SDK, so two SDKs on one host never share (and misparse)
+// each other's record; the key derivation and AAD are the same in every SDK.
+const offlineStateFileName = "offline-state-go-v1.bin"
 
 // StateBackend stores the one sealed offline-state record of an
 // (account, product). The record is opaque, already encrypted and
