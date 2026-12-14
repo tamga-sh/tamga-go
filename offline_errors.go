@@ -37,6 +37,10 @@ var (
 	// needs (no installed bundle to verify, renew or deactivate). Recovery is a
 	// new activation request: the server adopts the same machine, no new seat.
 	ErrStateMissing = errors.New("tamga: STATE_MISSING: there is no offline activation on this machine")
+	// ErrOfflineReceiptLimit: 16 deactivation receipts are already waiting to be
+	// delivered. The installed bundle is untouched; clear a delivered receipt
+	// (ClearDeactivationReceipt) and deactivate again.
+	ErrOfflineReceiptLimit = errors.New("tamga: OFFLINE_RECEIPT_LIMIT: too many undelivered deactivation receipts")
 	// ErrOfflineRequestTooLarge: the request text would exceed the 1536-byte
 	// limit of the tor1 format.
 	ErrOfflineRequestTooLarge = errors.New("tamga: OFFLINE_REQUEST_TOO_LARGE: the offline request exceeds 1536 bytes")

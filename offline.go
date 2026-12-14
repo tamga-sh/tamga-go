@@ -243,7 +243,7 @@ type OfflineStatus struct {
 	// none or nothing is installed.
 	ExpiresAt int64
 	// ReceiptOutstanding reports a deactivation receipt that has not been
-	// cleared yet (PendingReceipt shows it again).
+	// cleared yet (PendingReceipts shows them again).
 	ReceiptOutstanding bool
 }
 
@@ -257,16 +257,17 @@ func (a *OfflineActivator) Status() (OfflineStatus, error) {
 	if err != nil {
 		return OfflineStatus{}, err
 	}
-	out := OfflineStatus{ReceiptOutstanding: st.Receipt != nil}
-	if st.Pending != nil {
-		out.PendingKind = st.Pending.Kind
+	out := OfflineStatus{ReceiptOutstanding: len(st.Receipts) > 0}
+	pending := st.livePending(a.clock())
+	if pending != nil {
+		out.PendingKind = pending.Kind
 	}
 	switch {
 	case st.Installed != nil:
 		out.State, out.ExpiresAt = OfflineInstalled, st.Installed.EXP
-	case st.Pending != nil:
+	case pending != nil:
 		out.State = OfflinePending
-	case st.Receipt != nil || len(st.Tombstones) > 0:
+	case len(st.Receipts) > 0 || len(st.Tombstones) > 0:
 		out.State = OfflineTombstoned
 	default:
 		out.State = OfflineNone
@@ -276,8 +277,9 @@ func (a *OfflineActivator) Status() (OfflineStatus, error) {
 
 // PendingRequest returns the activation or renewal request that is waiting for
 // its bundle, exactly as it was created (same text, same nonce), so a restart
-// between creating the request and importing the answer loses nothing. It is
-// ErrOfflineNoPendingRequest when none is waiting.
+// between creating the request and importing the answer loses nothing. A
+// request waits 30 days, the server's own freshness window; it is
+// ErrOfflineNoPendingRequest when none is waiting or the last one expired.
 func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -285,10 +287,11 @@ func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st.Pending == nil {
+	pending := st.livePending(a.clock())
+	if pending == nil {
 		return nil, ErrOfflineNoPendingRequest
 	}
-	return a.showAgain(st.Pending.Kind, st.Pending.Text)
+	return a.showAgain(pending.Kind, pending.Text)
 }
 
 // DiscardPending drops the waiting activation or renewal request, so that the
@@ -307,35 +310,52 @@ func (a *OfflineActivator) DiscardPending() error {
 	return a.save(st, false)
 }
 
-// PendingReceipt returns the outstanding deactivation receipt again, exactly as
-// created. It is ErrStateMissing when none is outstanding.
-func (a *OfflineActivator) PendingReceipt() (*OfflineRequest, error) {
+// OfflineReceipt is one deactivation receipt that has not been delivered yet.
+type OfflineReceipt struct {
+	// Request is the receipt to carry to the offline activation page.
+	Request *OfflineRequest
+	// JTI is the id of the bundle the receipt released; it keys
+	// ClearDeactivationReceipt.
+	JTI       string
+	LicenseID string
+	MachineID string
+}
+
+// PendingReceipts returns every deactivation receipt still waiting to be
+// delivered, oldest first, exactly as created. The list is empty when none is.
+func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
 	}
-	if st.Receipt == nil {
-		return nil, fmt.Errorf("%w: no deactivation receipt is outstanding", ErrStateMissing)
+	out := make([]OfflineReceipt, 0, len(st.Receipts))
+	for _, r := range st.Receipts {
+		req, err := a.showAgain(OfflineDeactivate, r.Text)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, OfflineReceipt{Request: req, JTI: r.JTI, LicenseID: r.LicenseID, MachineID: r.MachineID})
 	}
-	return a.showAgain(OfflineDeactivate, st.Receipt.Text)
+	return out, nil
 }
 
-// ClearDeactivationReceipt forgets the outstanding receipt. Call it once the
-// receipt has reached the server (the page confirmed the seat is free). It does
-// nothing when none is outstanding.
-func (a *OfflineActivator) ClearDeactivationReceipt() error {
+// ClearDeactivationReceipt forgets the receipt of the bundle with this jti.
+// Call it once that receipt has reached the server (the page confirmed the seat
+// is free). It does nothing when there is no such receipt.
+func (a *OfflineActivator) ClearDeactivationReceipt(jti string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return err
 	}
-	if st.Receipt == nil {
+	kept := slices.DeleteFunc(slices.Clone(st.Receipts), func(r offlineReceipt) bool { return r.JTI == jti })
+	if len(kept) == len(st.Receipts) {
 		return nil
 	}
-	st.Receipt = nil
+	st.Receipts = kept
 	return a.save(st, false)
 }
 
@@ -364,14 +384,16 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 // drops one explicitly. A renewal needs an installed bundle (ErrStateMissing
 // otherwise). Deactivation has its own call, CreateDeactivationReceipt.
 //
-// An outstanding deactivation receipt is never touched, so a device can
-// activate again while its old seat is still being released.
+// Outstanding deactivation receipts are never touched, so a device can
+// activate again while an old seat is still being released.
 //
 // Activation can start from a damaged state record (ErrStateTampered): that is
-// the recovery path. It starts from an empty record, which also forgets the
-// time mark and the revoked-bundle list (a rollback-mark reset the server's own
-// offline_ttl and seat limits bound), and the server adopts the same machine
-// instead of using a second seat. Nothing else resets a damaged record by itself.
+// the recovery path. It starts from an empty record, exactly as if the file had
+// been deleted: the time mark (also the in-process one), the revoked-bundle
+// list and every outstanding receipt are gone (a lost receipt means the vendor
+// frees that seat in the console). The server's own offline_ttl and seat limits
+// bound the rollback this allows, and it adopts the same machine instead of
+// using a second seat. Nothing else resets a damaged record by itself.
 func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMachineInfo) (*OfflineRequest, error) {
 	if kind != OfflineActivate && kind != OfflineRenew {
 		return nil, offlineConfigErr("CreateRequest builds activate and renew requests; use CreateDeactivationReceipt for deactivate")
@@ -383,10 +405,13 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 		if kind != OfflineActivate || !errors.Is(err, ErrStateTampered) {
 			return nil, err
 		}
+		// A1: start over from an empty record, and forget the in-process
+		// time mark too, so "the mark is reset" holds in this process as well.
 		st = offlineState{V: offlineStateVersion}
+		a.memoHW = 0
 	}
-	if st.Pending != nil && st.Pending.Kind == kind {
-		return a.showAgain(kind, st.Pending.Text)
+	if pending := st.livePending(a.clock()); pending != nil && pending.Kind == kind {
+		return a.showAgain(kind, pending.Text)
 	}
 	licenseID, machineID := a.cfg.LicenseID, ""
 	if kind == OfflineRenew {
@@ -403,27 +428,27 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 	if err != nil {
 		return nil, err
 	}
-	st.Pending = &offlinePending{
-		Kind: kind, Nonce: f.nonce, Digest: digest, Text: req.Text,
-		LicenseID: licenseID, MachineID: machineID, Created: f.iat,
-	}
+	st.Pending = &offlinePending{Kind: kind, Nonce: f.nonce, Digest: digest, Text: req.Text, Created: f.iat}
 	if err := a.save(st, false); err != nil {
 		return nil, err
 	}
 	return req, nil
 }
 
-// CreateDeactivationReceipt hands this machine's seat back. It first records
-// the deactivation locally (the installed bundle's id joins the revoked list,
-// the bundle is removed and the licence stops verifying) and only then returns
-// the receipt, so a crash in between leaves the licence disabled, never the seat
-// held. The customer carries the receipt to the offline activation page, which
-// releases the seat.
+// CreateDeactivationReceipt hands this machine's seat back. With a bundle
+// installed it first records the deactivation locally (the bundle's id joins the
+// revoked list, the bundle is removed and the licence stops verifying) and only
+// then returns the receipt, so a crash in between leaves the licence disabled,
+// never the seat held. The customer carries the receipt to the offline
+// activation page, which releases the seat.
 //
-// It is idempotent: while a receipt is outstanding, the same receipt is
-// returned again (PendingReceipt does the same without the call). It stays
-// until ClearDeactivationReceipt. With no receipt and no installed bundle there
-// is nothing to receipt: ErrStateMissing. A renewal still pending is dropped,
+// Receipts are a list, one per deactivated bundle, because replacing an
+// undelivered receipt would strand its seat: deactivate, activate again and
+// deactivate again gives two receipts, both in PendingReceipts, each until its
+// ClearDeactivationReceipt. At most 16 wait at once; one more is
+// ErrOfflineReceiptLimit and leaves the installed bundle alone. With nothing
+// installed the most recent outstanding receipt is returned again, and with no
+// receipt either it is ErrStateMissing. A renewal still pending is dropped,
 // since nothing is left to renew.
 func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) {
 	a.mu.Lock()
@@ -432,25 +457,28 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 	if err != nil {
 		return nil, err
 	}
-	if st.Receipt != nil {
-		return a.showAgain(OfflineDeactivate, st.Receipt.Text)
-	}
-	if st.Installed == nil {
+	inst := st.Installed
+	if inst == nil {
+		if n := len(st.Receipts); n > 0 {
+			return a.showAgain(OfflineDeactivate, st.Receipts[n-1].Text)
+		}
 		return nil, fmt.Errorf("%w: there is no installed bundle to deactivate", ErrStateMissing)
 	}
-	f, err := a.fields(OfflineDeactivate, st.Installed.LicenseID, st.Installed.MachineID, OfflineMachineInfo{})
+	if len(st.Receipts) >= maxOfflineReceipts {
+		return nil, ErrOfflineReceiptLimit
+	}
+	f, err := a.fields(OfflineDeactivate, inst.LicenseID, inst.MachineID, OfflineMachineInfo{})
 	if err != nil {
 		return nil, err
 	}
-	req, digest, err := finishOfflineRequest(f, a.cfg.PageBaseURL)
+	req, _, err := finishOfflineRequest(f, a.cfg.PageBaseURL)
 	if err != nil {
 		return nil, err
 	}
-	st = st.withTombstone(st.Installed.JTI)
-	st.Receipt = &offlineReceipt{
-		Nonce: f.nonce, Digest: digest, Text: req.Text,
-		LicenseID: st.Installed.LicenseID, MachineID: st.Installed.MachineID, Created: f.iat,
-	}
+	st = st.withTombstone(inst.JTI)
+	st.Receipts = append(slices.Clone(st.Receipts), offlineReceipt{
+		JTI: inst.JTI, Text: req.Text, LicenseID: inst.LicenseID, MachineID: inst.MachineID, Created: f.iat,
+	})
 	st.Installed = nil
 	if st.Pending != nil && st.Pending.Kind == OfflineRenew {
 		st.Pending = nil

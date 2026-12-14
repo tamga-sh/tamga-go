@@ -392,7 +392,10 @@ func TestOffline_PlainFilesAreRefused(t *testing.T) {
 
 func TestOffline_ExpiredAndFutureBundles(t *testing.T) {
 	h := newHarness(t)
+	// The request is older than the bundle it receives, as it must be.
+	h.now.Store(t0 - 8000)
 	req := h.request(tamga.OfflineActivate)
+	h.now.Store(t0)
 	_, err := h.act.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
 		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0-7200, 0), ExpiresAt: time.Unix(t0-3600, 0)}
 	}))
@@ -513,49 +516,124 @@ func TestOffline_DeactivationReceipt(t *testing.T) {
 	wantErr(t, err, tamga.ErrStateMissing)
 }
 
-func TestOffline_TheReceiptIsIdempotentDurableAndClearedOnlyOnRequest(t *testing.T) {
+func TestOffline_TheReceiptIsDurableAndClearedOnlyOnRequest(t *testing.T) {
 	h := newHarness(t)
-	h.install()
-	first, err := h.act.CreateDeactivationReceipt()
+	first := h.install()
+	r1, err := h.act.CreateDeactivationReceipt()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// With nothing installed, asking again shows the same receipt.
 	h.now.Store(t0 + 77)
-	second, err := h.act.CreateDeactivationReceipt()
-	if err != nil || second.Text != first.Text {
-		t.Fatalf("a second receipt call must return the same receipt: %v", err)
+	again, err := h.act.CreateDeactivationReceipt()
+	if err != nil || again.Text != r1.Text {
+		t.Fatalf("a second receipt call with nothing installed must re-show the receipt: %v", err)
 	}
-	shown, err := h.other().PendingReceipt()
-	if err != nil || shown.Text != first.Text {
-		t.Fatalf("PendingReceipt after restart = %v, %v", shown, err)
+	list, err := h.other().PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].Request.Text != r1.Text || list[0].JTI != first.Bundle.JTI ||
+		list[0].LicenseID != first.Bundle.LicenseID || list[0].MachineID != first.Bundle.MachineID {
+		t.Fatalf("PendingReceipts after restart = %+v, %v", list, err)
 	}
 	// A new activation neither clears nor replaces the receipt.
-	req := h.request(tamga.OfflineActivate)
-	if _, err = h.act.ImportBundle(h.bundle(req)); err != nil {
+	if _, err = h.act.ImportBundle(h.bundle(h.request(tamga.OfflineActivate))); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := h.act.Status(); !st.ReceiptOutstanding || st.State != tamga.OfflineInstalled {
 		t.Fatalf("status after re-activation = %+v", st)
 	}
-	if shown, err = h.act.PendingReceipt(); err != nil || shown.Text != first.Text {
-		t.Fatalf("the receipt must survive an activation: %v", err)
+	if err = h.act.ClearDeactivationReceipt("no-such-jti"); err != nil {
+		t.Fatalf("clearing an unknown jti must be a no-op: %v", err)
 	}
-	if err = h.act.ClearDeactivationReceipt(); err != nil {
+	if list, _ = h.act.PendingReceipts(); len(list) != 1 {
+		t.Fatalf("an unknown jti cleared something: %+v", list)
+	}
+	if err = h.act.ClearDeactivationReceipt(first.Bundle.JTI); err != nil {
 		t.Fatal(err)
 	}
-	if err = h.act.ClearDeactivationReceipt(); err != nil {
-		t.Fatalf("clearing nothing must succeed: %v", err)
+	if list, _ = h.act.PendingReceipts(); len(list) != 0 {
+		t.Fatalf("receipt still listed after Clear: %+v", list)
 	}
-	_, err = h.act.PendingReceipt()
-	wantErr(t, err, tamga.ErrStateMissing)
 	if st, _ := h.act.Status(); st.ReceiptOutstanding {
 		t.Fatal("the receipt is still outstanding after Clear")
 	}
-	// With the receipt gone and the bundle installed, deactivating makes a new one.
-	again, err := h.act.CreateDeactivationReceipt()
-	if err != nil || again.Text == first.Text {
-		t.Fatalf("a receipt after Clear must be a new one: %v", err)
+}
+
+// The exact sequence of the review: the second deactivation must release the
+// second bundle, not hand back the first receipt and leave bundle two installed.
+func TestOffline_DeactivateActivateDeactivateYieldsTwoReceiptsAndNothingInstalled(t *testing.T) {
+	h := newHarness(t)
+	b1 := h.install()
+	r1, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
 	}
+	h.now.Store(t0 + 10)
+	b2 := h.install(func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+10, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+	})
+	if b1.Bundle.JTI == b2.Bundle.JTI {
+		t.Fatal("test setup: the two bundles must differ")
+	}
+	h.now.Store(t0 + 20)
+	r2, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Text == r1.Text {
+		t.Fatal("the second deactivation returned the first receipt")
+	}
+	_, err = h.act.VerifyInstalled()
+	wantErr(t, err, tamga.ErrStateMissing)
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 2 || list[0].Request.Text != r1.Text || list[1].Request.Text != r2.Text ||
+		list[0].JTI != b1.Bundle.JTI || list[1].JTI != b2.Bundle.JTI {
+		t.Fatalf("receipts = %+v, %v", list, err)
+	}
+	// With nothing installed the most recent receipt is re-shown.
+	again, err := h.act.CreateDeactivationReceipt()
+	if err != nil || again.Text != r2.Text {
+		t.Fatalf("re-show = %v", err)
+	}
+	// Clearing one leaves the other.
+	if err = h.act.ClearDeactivationReceipt(b1.Bundle.JTI); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ = h.act.PendingReceipts(); len(list) != 1 || list[0].JTI != b2.Bundle.JTI {
+		t.Fatalf("after clearing the first = %+v", list)
+	}
+}
+
+func TestOffline_TheSeventeenthReceiptIsRefusedAndLeavesTheBundleInstalled(t *testing.T) {
+	h := newHarness(t)
+	for i := 0; i < 16; i++ {
+		h.now.Store(t0 + int64(i)*10)
+		h.install(func(s *tamgatest.OfflineBundleSpec) {
+			s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+int64(i)*10, 0), ExpiresAt: time.Unix(t0+100_000, 0)}
+		})
+		if _, err := h.act.CreateDeactivationReceipt(); err != nil {
+			t.Fatalf("receipt %d: %v", i+1, err)
+		}
+	}
+	h.now.Store(t0 + 500)
+	installed := h.install(func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0+500, 0), ExpiresAt: time.Unix(t0+100_000, 0)}
+	})
+	_, err := h.act.CreateDeactivationReceipt()
+	wantErr(t, err, tamga.ErrOfflineReceiptLimit)
+	if _, err = h.act.VerifyInstalled(); err != nil {
+		t.Fatalf("a refused receipt must leave the bundle installed: %v", err)
+	}
+	list, _ := h.act.PendingReceipts()
+	if len(list) != 16 {
+		t.Fatalf("%d receipts", len(list))
+	}
+	if err = h.act.ClearDeactivationReceipt(list[0].JTI); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatalf("after clearing one the next deactivation must work: %v", err)
+	}
+	_ = installed
 }
 
 func TestOffline_ADeactivatedBundleIsRevokedNotNoPending(t *testing.T) {
@@ -1342,8 +1420,8 @@ func TestOffline_ActivationOverATamperedRecordStartsFromAnEmptyOne(t *testing.T)
 	if errors.Is(err, tamga.ErrOfflineBundleRevoked) {
 		t.Fatal("the revoked list survived a reset record")
 	}
-	if st, _ := h.act.Status(); st.ReceiptOutstanding {
-		t.Fatal("the receipt survived a reset record")
+	if list, _ := h.act.PendingReceipts(); len(list) != 0 {
+		t.Fatal("the receipts survived a reset record")
 	}
 }
 
@@ -1415,5 +1493,79 @@ func TestOffline_TheEnvelopeFingerprintIsCheckedOnItsOwn(t *testing.T) {
 	wantErr(t, err, tamga.ErrFingerprintMismatch)
 	if st, _ := h.act.Status(); st.State != tamga.OfflinePending {
 		t.Fatalf("a refused bundle changed the state: %+v", st)
+	}
+}
+
+func TestOffline_APendingRequestExpiresAfterThirtyDays(t *testing.T) {
+	const month = 30 * 24 * 3600
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	answer := func(at int64) string {
+		return h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+			s.Claims = tamgatest.Claims{IssuedAt: time.Unix(at, 0), ExpiresAt: time.Unix(at+3600, 0)}
+		})
+	}
+	h.now.Store(t0 + month + 1)
+	b := answer(t0 + month + 1)
+	_, err := h.act.ImportBundle(b)
+	wantErr(t, err, tamga.ErrOfflineNoPendingRequest)
+	if _, err = h.act.PendingRequest(); !errors.Is(err, tamga.ErrOfflineNoPendingRequest) {
+		t.Fatalf("PendingRequest of an expired request = %v", err)
+	}
+	if st, _ := h.act.Status(); st.State != tamga.OfflineNone || st.PendingKind != "" {
+		t.Fatalf("status = %+v", st)
+	}
+	fresh := h.request(tamga.OfflineActivate)
+	if fresh.Text == req.Text {
+		t.Fatal("CreateRequest must not re-show an expired request")
+	}
+}
+
+func TestOffline_AThirtyDayOldRequestIsStillAnswerable(t *testing.T) {
+	const month = 30 * 24 * 3600
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	h.now.Store(t0 + month)
+	if _, err := h.act.ImportBundle(h.bundle(req)); err != nil {
+		t.Fatalf("a request exactly 30 days old: %v", err)
+	}
+}
+
+func TestOffline_ABundleIssuedBeforeItsRequestIsNotItsAnswer(t *testing.T) {
+	h := newHarness(t)
+	h.now.Store(t0 + 10_000)
+	req := h.request(tamga.OfflineActivate)
+	at := func(iat int64) string {
+		return h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+			s.Claims = tamgatest.Claims{IssuedAt: time.Unix(iat, 0), ExpiresAt: time.Unix(t0+50_000, 0)}
+		})
+	}
+	_, err := h.act.ImportBundle(at(t0 + 10_000 - 301))
+	wantErr(t, err, tamga.ErrOfflineNonceMismatch)
+	if _, err = h.act.ImportBundle(at(t0 + 10_000 - 300)); err != nil {
+		t.Fatalf("exactly 300 s before the request: %v", err)
+	}
+}
+
+func TestOffline_TamperedRecoveryAlsoResetsTheInProcessTimeMark(t *testing.T) {
+	h := newHarness(t)
+	h.install(longLived)
+	h.now.Store(t0 + 5000)
+	if _, err := h.act.VerifyInstalled(); err != nil {
+		t.Fatal(err)
+	}
+	// The same process: the clock is wound back past the tolerance while the
+	// record is damaged, then the customer re-activates.
+	h.now.Store(t0 + 100)
+	flip(t, h.backend, 20)
+	req := h.request(tamga.OfflineActivate)
+	if now, err := h.act.TrustedNow(); err != nil || now != t0+100 {
+		t.Fatalf("after the reset, trusted now = %d, %v; the old in-process mark must be gone", now, err)
+	}
+	if _, err := h.act.ImportBundle(h.bundle(req)); err != nil {
+		t.Fatalf("a bundle for the new request: %v", err)
+	}
+	if _, err := h.act.VerifyInstalled(); err != nil {
+		t.Fatalf("verifying right after recovery: %v", err)
 	}
 }

@@ -9,16 +9,20 @@
 //	go run ./examples/offline_activation renew      -account A -product P -pubkey B64 -page https://console.example.com
 //	go run ./examples/offline_activation verify     -account A -product P -pubkey B64
 //	go run ./examples/offline_activation deactivate -account A -product P -pubkey B64
-//	go run ./examples/offline_activation receipt    -account A -product P -pubkey B64
-//	go run ./examples/offline_activation clear-receipt -account A -product P -pubkey B64
+//	go run ./examples/offline_activation receipts   -account A -product P -pubkey B64
+//	go run ./examples/offline_activation clear-receipt -account A -product P -pubkey B64 -jti JTI
+//	go run ./examples/offline_activation discard    -account A -product P -pubkey B64
 //
 // The licence key is read from the TAMGA_LICENSE_KEY environment variable, or
 // from standard input with -key-stdin; it is never a command-line flag, because
-// arguments are visible to every user of the machine. request and deactivate
-// are idempotent while their request or receipt is outstanding, so running
-// them again after a restart shows the same one; pending and receipt show it
-// without creating anything. -pubkey is the account's base64 SPKI DER ML-DSA-87
-// public key, compiled into a real application (never fetched at runtime).
+// arguments are visible to every user of the machine. request is idempotent
+// while a request is waiting, so running it again after a restart shows the
+// same one; pending and receipts show what is waiting without creating
+// anything, and discard drops a waiting request. deactivate releases the
+// installed bundle and prints its receipt; every receipt stays listed by
+// receipts until clear-receipt confirms it was delivered. -pubkey is the
+// account's base64 SPKI DER ML-DSA-87 public key, compiled into a real
+// application (never fetched at runtime).
 // -dir overrides where the sealed state is kept. The fingerprint is this
 // machine's hardware fingerprint; use a CustomFingerprint if your product names
 // its own.
@@ -42,7 +46,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: offline_activation request|pending|renew|import|verify|deactivate|receipt|clear-receipt [flags]")
+		log.Fatal("usage: offline_activation request|pending|renew|import|verify|deactivate|receipts|clear-receipt|discard [flags]")
 	}
 	command := os.Args[1]
 	fs := flag.NewFlagSet(command, flag.ExitOnError)
@@ -54,6 +58,7 @@ func main() {
 		pageURL   = fs.String("page", "", "console origin, to print the offline activation page URL")
 		dir       = fs.String("dir", "", "directory for the sealed state (default: the platform's data directory)")
 		bundle    = fs.String("bundle", "", "the .tamga bundle file (import)")
+		jti       = fs.String("jti", "", "id of the bundle whose receipt was delivered (clear-receipt)")
 		namespace = fs.String("namespace", "offline-activation-example", "fingerprint namespace")
 	)
 	if err := fs.Parse(os.Args[2:]); err != nil {
@@ -126,16 +131,28 @@ func main() {
 		report(err)
 		fmt.Println("this machine is deactivated locally; take the receipt to the activation page to free the seat")
 		emit(req)
-	case "receipt":
-		req, err := activator.PendingReceipt()
+	case "receipts":
+		list, err := activator.PendingReceipts()
 		report(err)
-		emit(req)
+		if len(list) == 0 {
+			fmt.Println("no receipt is waiting")
+		}
+		for _, r := range list {
+			fmt.Println("bundle", r.JTI)
+			emit(r.Request)
+		}
 	case "clear-receipt":
+		if *jti == "" {
+			log.Fatal("-jti is required: the id printed by `receipts`")
+		}
 		// Only after the activation page confirmed the seat is free.
-		report(activator.ClearDeactivationReceipt())
+		report(activator.ClearDeactivationReceipt(*jti))
 		fmt.Println("receipt cleared")
+	case "discard":
+		report(activator.DiscardPending())
+		fmt.Println("the waiting request, if any, was dropped")
 	default:
-		log.Fatal("unknown command: use request, pending, renew, import, verify, deactivate, receipt or clear-receipt")
+		log.Fatal("unknown command: use request, pending, renew, import, verify, deactivate, receipts, clear-receipt or discard")
 	}
 }
 

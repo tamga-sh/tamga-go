@@ -16,13 +16,19 @@ const (
 	offlineStateAAD       = "tamga-offline-state/v1"
 	offlineStateNonceSize = 12
 	maxOfflineTombstones  = 16
+	maxOfflineReceipts    = 16
+	// pendingRequestMaxAge is how long a request waits for its bundle: the
+	// server's own freshness window for a request.
+	pendingRequestMaxAge = 30 * 24 * 3600
+	// pendingIATSkewSeconds is how far before its request a bundle's iat may lie.
+	pendingIATSkewSeconds = 300
 )
 
 // offlineState is the plaintext of the sealed record. Its layout is private to
 // this SDK: other SDKs seal their own, and nothing reads it across languages.
 type offlineState struct {
 	Pending    *offlinePending   `json:"pending,omitempty"`
-	Receipt    *offlineReceipt   `json:"receipt,omitempty"`
+	Receipts   []offlineReceipt  `json:"receipts,omitempty"`
 	Installed  *offlineInstalled `json:"installed,omitempty"`
 	Tombstones []string          `json:"tombstones"`
 	V          int               `json:"v"`
@@ -34,21 +40,19 @@ type offlineState struct {
 // Digest is the lower-case hex SHA-256 of Text, the full request text, which is
 // kept so the request can be shown again after a restart.
 type offlinePending struct {
-	Kind      OfflineRequestKind `json:"kind"`
-	Nonce     string             `json:"nonce"`
-	Digest    string             `json:"digest"`
-	Text      string             `json:"text"`
-	LicenseID string             `json:"license_id"`
-	MachineID string             `json:"machine_id"`
-	Created   int64              `json:"created"`
+	Kind    OfflineRequestKind `json:"kind"`
+	Nonce   string             `json:"nonce"`
+	Digest  string             `json:"digest"`
+	Text    string             `json:"text"`
+	Created int64              `json:"created"`
 }
 
-// offlineReceipt is the deactivation request that still has to reach the
-// server. It is separate from the pending request: no bundle answers it, and it
-// lives until the caller clears it.
+// offlineReceipt is a deactivation request that still has to reach the server,
+// keyed by the jti of the bundle it released. There is one per deactivation, up
+// to maxOfflineReceipts, because replacing an undelivered receipt would strand
+// its seat; each lives until the caller clears it.
 type offlineReceipt struct {
-	Nonce     string `json:"nonce"`
-	Digest    string `json:"digest"`
+	JTI       string `json:"jti"`
 	Text      string `json:"text"`
 	LicenseID string `json:"license_id"`
 	MachineID string `json:"machine_id"`
@@ -64,6 +68,15 @@ type offlineInstalled struct {
 	MachineID string `json:"machine_id"`
 	IAT       int64  `json:"iat"`
 	EXP       int64  `json:"exp"`
+}
+
+// livePending returns the pending request unless it has waited longer than the
+// server accepts one for.
+func (s offlineState) livePending(now int64) *offlinePending {
+	if s.Pending == nil || now-s.Pending.Created > pendingRequestMaxAge {
+		return nil
+	}
+	return s.Pending
 }
 
 func (s offlineState) withTombstone(jti string) offlineState {
@@ -149,6 +162,9 @@ func (z offlineStateSealer) open(blob []byte) (offlineState, error) {
 	}
 	if st.V != offlineStateVersion {
 		return zero, fmt.Errorf("%w: unsupported record version %d", ErrStateTampered, st.V)
+	}
+	if len(st.Receipts) > maxOfflineReceipts {
+		return zero, fmt.Errorf("%w: too many receipts", ErrStateTampered)
 	}
 	if p := st.Pending; p != nil && p.Kind != OfflineActivate && p.Kind != OfflineRenew {
 		return zero, fmt.Errorf("%w: unknown pending kind", ErrStateTampered)

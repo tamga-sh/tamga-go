@@ -142,12 +142,15 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 	if st.hasTombstone(payload.Meta.JTI) {
 		return nil, ErrOfflineBundleRevoked
 	}
-	if st.Pending == nil {
+	pending := st.livePending(a.clock())
+	if pending == nil {
 		return nil, ErrOfflineNoPendingRequest
 	}
-	if string(st.Pending.Kind) != at.Kind ||
-		!constantTimeEqual(st.Pending.Nonce, at.RequestNonce) ||
-		!constantTimeEqual(st.Pending.Digest, at.RequestDigest) {
+	if string(pending.Kind) != at.Kind ||
+		!constantTimeEqual(pending.Nonce, at.RequestNonce) ||
+		!constantTimeEqual(pending.Digest, at.RequestDigest) ||
+		payload.Meta.IAT < pending.Created-pendingIATSkewSeconds {
+		// A bundle issued before the request existed cannot be its answer.
 		return nil, ErrOfflineNonceMismatch
 	}
 	if at.Kind == string(OfflineRenew) {
