@@ -895,7 +895,9 @@ every expiry check, so setting the clock back no longer extends an offline licen
 than 5 minutes behind the mark (`OfflineConfig.RollbackTolerance`, 1 minute to 1 hour) makes
 `VerifyInstalled` fail with `ErrClockRollback`; forward jumps are allowed. **Importing a renewal is
 the way out of a stuck `ErrClockRollback`:** an import does not consult the mark, uses
-`max(system time, bundle iat)`, and sets the mark to that, even if it lowers it. Pass your own
+`max(system time, bundle iat)`, and sets the mark to that, even if it lowers it. A bundle issued
+more than 60 seconds ahead of the *system* clock is still refused (`ErrFileNotYetValid`): the
+device clock is behind, so fix the clock and import again. Pass your own
 `Clock` in `OfflineConfig` for tests.
 
 **State.** One sealed record per (account, product): AES-256-GCM under a key derived from the licence
@@ -920,7 +922,12 @@ request, and keep the result in your application until `Bundle.ExpiresAt`.
 is verified against your compiled-in keys before anything inside is decoded; only a key the set
 marks `active` may sign an import (a retired key still verifies a bundle that is already
 installed). A malformed file, a forgery, a wrong context and an unknown key are all the same
-`ErrOfflineBundleInvalid` with one fixed message. Then the account, product and fingerprint
+`ErrOfflineBundleInvalid` with one fixed message, as is a text over 1 MiB (checked before any
+decoding, trailing whitespace included). Once the signature holds, members a newer server adds are
+ignored, but a bundle that is not what the spec says is `ErrOfflineBundleInvalid` too: another
+`data.type`, a `data.id` that is not `meta.jti`, a nonce that is not canonical base64url of 32
+bytes, a digest that is not 64 lower-case hex characters, a negative `iat`, an `exp` not after `iat`,
+or an `exp` or id that disagrees with the files inside. Then the account, product and fingerprint
 (`ErrFingerprintMismatch`), replay (`ErrOfflineBundleRevoked`), the pending request (nonce and
 digest, constant time: `ErrOfflineNoPendingRequest`, `ErrOfflineNonceMismatch`), renewals only
 newer than the installed bundle (`ErrOfflineBundleOutdated`), the time, and last the file pair

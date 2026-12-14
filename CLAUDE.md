@@ -148,6 +148,14 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   findings in `hardware_windows.go` are the unavoidable pointer casts of two Windows calls; a
   file-scoped G103 exclusion for that one file in `.golangci.yml` is an owner decision of 2026-12-02
   (the file's comment records the reason and the condition to revisit). Do not widen it.
+- **Offline activation is pinned by `testdata/offline-vectors/`, not by this SDK.** Byte-for-byte `cp` copies of the
+  API's `offline-request-v1.json` / `offline-bundle-v1.json` (`PROVENANCE.md` has the source sha, the hashes and the
+  re-check rule; never `git show > file`, never regenerate or edit). `offline_request_vectors_test.go` demands the
+  request builder be byte-equal to every `build_exact` vector (A13); `offline_vectors_test.go` runs every bundle vector
+  through `OfflineActivator`. `valid_renew_without_exp` contradicts A8 (its machine file has an `exp`), so the SDK
+  refuses it and `vectorDefects` pins that; drop the entry when the vector is fixed. The size cap is checked on the raw
+  bundle text (before any trimming), and nonce/digest/iat/exp shape rules sit in `offlineBundlePayload.checkShape`,
+  before the pending-request match.
 - **The server rates the fingerprint; the SDK only reads the rating** (`tamga-api` 0.5.2). A machine
   carries `FingerprintScheme`, `FingerprintSource`, `FingerprintStrength` and `FingerprintBelowMinimum`;
   a policy carries `FingerprintMinStrength`; `GET /machines` takes `filter[fingerprint_strength]` as ONE
