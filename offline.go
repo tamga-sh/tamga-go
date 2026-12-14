@@ -363,7 +363,9 @@ func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	for _, r := range st.Receipts {
 		req, err := a.showAgain(OfflineDeactivate, r.Text)
 		if err != nil {
-			return nil, err
+			// One unusable page URL must not hide the other receipts or this
+			// one's jti: list the receipt without its URL.
+			req, _ = requestFromText(OfflineDeactivate, r.Text, a.value, a.cfg.AccountID, "")
 		}
 		out = append(out, OfflineReceipt{Request: req, JTI: r.JTI, LicenseID: r.LicenseID, MachineID: r.MachineID, Created: r.Created})
 	}
