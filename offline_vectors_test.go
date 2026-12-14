@@ -21,15 +21,6 @@ import (
 // 2025, so each test runs its device clock shortly after the bundle's iat.
 const vectorIssuedAt int64 = 1_764_460_800 // the activation bundles' iat
 
-// vectorDefects names the "ok" vectors that contradict the spec's own rule
-// ("meta.exp is present iff the machine file has an exp and equals it", A8) and
-// are therefore refused. valid_renew_without_exp carries meta without exp but
-// the activation bundle's machine file, which has one. The test pins the
-// refusal and fails when the vector is fixed, so the entry cannot linger.
-var vectorDefects = map[string]string{
-	"valid_renew_without_exp": "the machine file inside has an exp but meta has none",
-}
-
 type bundleVectorFile struct {
 	Key struct {
 		KID string `json:"kid"`
@@ -202,12 +193,6 @@ func checkValidBundleVector(t *testing.T, f bundleVectorFile, c bundleVectorCase
 		pendFor(t, a, tamga.OfflineActivate, requests["valid_activate"], want.Meta.IAT)
 	}
 	got, err := a.ImportBundle(c.Bundle)
-	if why, defect := vectorDefects[c.Name]; defect {
-		if !errors.Is(err, tamga.ErrOfflineBundleInvalid) || !strings.Contains(err.Error(), "expiry") {
-			t.Fatalf("known vector defect (%s): ImportBundle = %v, want the expiry refusal; if the vector was fixed, drop it from vectorDefects", why, err)
-		}
-		return
-	}
 	if err != nil {
 		t.Fatalf("ImportBundle: %v", err)
 	}

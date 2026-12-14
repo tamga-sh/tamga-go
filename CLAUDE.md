@@ -152,8 +152,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   API's `offline-request-v1.json` / `offline-bundle-v1.json` (`PROVENANCE.md` has the source sha, the hashes and the
   re-check rule; never `git show > file`, never regenerate or edit). `offline_request_vectors_test.go` demands the
   request builder be byte-equal to every `build_exact` vector (A13); `offline_vectors_test.go` runs every bundle vector
-  through `OfflineActivator`. `valid_renew_without_exp` contradicts A8 (its machine file has an `exp`), so the SDK
-  refuses it and `vectorDefects` pins that; drop the entry when the vector is fixed. The size cap is checked on the raw
+  through `OfflineActivator`. The size cap is checked on the raw
   bundle text (before any trimming), and nonce/digest/iat/exp shape rules sit in `offlineBundlePayload.checkShape`,
   before the pending-request match.
 - **The server rates the fingerprint; the SDK only reads the rating** (`tamga-api` 0.5.2). A machine
