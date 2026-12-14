@@ -868,7 +868,9 @@ verified, err = activator.VerifyInstalled()
 ```
 
 `CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends.
-`DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one; a request
+While a bundle is installed, `CreateRequest(tamga.OfflineActivate, ...)` and an imported activate
+bundle are refused with `ErrOfflineAlreadyInstalled` (renew or deactivate first), so a seat is never
+silently stranded. `DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one; a request
 also stops being answerable 30 days after it was created, and a bundle issued more than 5 minutes
 before its request is refused as not an answer to it.
 `CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the

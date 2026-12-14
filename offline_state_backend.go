@@ -88,7 +88,10 @@ const (
 // renamed over the record, so an interrupted write leaves the previous record
 // intact; leftover temporary files of an interrupted write are removed by the
 // next Store. The file mode is 0600 and a directory it creates is 0700 (Unix;
-// Windows applies the directory's ACL). Reads refuse a symbolic link, a file
+// Windows applies the directory's ACL); a directory that already exists is
+// never re-chmodded, its mode is the caller's. A directory or other
+// non-regular entry at the state path is damage (ErrStateTampered on Load) that
+// the backend never deletes: Store names the path and asks for its removal. Reads refuse a symbolic link, a file
 // that is not regular and anything over 2 MiB.
 type FileStateBackend struct {
 	// syncDir flushes the directory after the rename; nil means syncDirectory.

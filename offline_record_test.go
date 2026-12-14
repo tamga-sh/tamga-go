@@ -2,6 +2,9 @@ package tamga_test
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -256,5 +259,59 @@ func TestOffline_TamperedRecoveryAlsoResetsTheInProcessTimeMark(t *testing.T) {
 	}
 	if _, err := h.act.VerifyInstalled(); err != nil {
 		t.Fatalf("verifying right after recovery: %v", err)
+	}
+}
+
+// A6b: a directory at the state path is damage the SDK reports and never
+// "repairs" by deleting someone's directory.
+func TestOffline_ADirectoryAtTheStatePathIsReportedAndNeverDeletedEvenByRecovery(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "offline-state.bin")
+	if err := os.MkdirAll(filepath.Join(keep, "precious"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fb, err := tamga.NewFileStateBackend(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newHarness(t, func(c *tamga.OfflineConfig) { c.State = fb })
+
+	_, err = h.act.Status()
+	wantErr(t, err, tamga.ErrStateTampered)
+	_, err = h.act.VerifyInstalled()
+	wantErr(t, err, tamga.ErrStateTampered)
+
+	// The A1 recovery path: the activation starts from an empty record, tries to
+	// store it, and fails naming the path and the remedy.
+	_, err = h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{})
+	if err == nil || !strings.Contains(err.Error(), keep) || !strings.Contains(err.Error(), "remove it") {
+		t.Fatalf("recovery over a directory: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(keep, "precious")); statErr != nil {
+		t.Fatalf("the SDK deleted or changed the directory: %v", statErr)
+	}
+	// Once the owner removes it, the same call works.
+	if err = os.RemoveAll(keep); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{}); err != nil {
+		t.Fatalf("after removing the directory: %v", err)
+	}
+}
+
+func TestFileStateBackend_ExistingDirectoryModeIsTheCallersToKeep(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("mode bits are not meaningful on Windows")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := tamga.NewFileStateBackend(dir)
+	if err := fb.Store([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o755 {
+		t.Fatalf("an existing directory was re-chmodded to %v", info.Mode().Perm())
 	}
 }
