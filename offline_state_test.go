@@ -517,3 +517,68 @@ func TestSecretString_RendersRedactedEverywhere(t *testing.T) {
 		t.Fatalf("sealer = %s", got)
 	}
 }
+
+func TestFileStateBackend_LoadRefusesAFileSwappedAfterTheCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+	dir := t.TempDir()
+	other := filepath.Join(dir, "other")
+	if err := os.WriteFile(other, []byte("not the state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := NewFileStateBackend(dir)
+	if err := fb.Store([]byte("state")); err != nil {
+		t.Fatal(err)
+	}
+	fb.afterLstat = func() {
+		path := filepath.Join(dir, offlineStateFileName)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("other", path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("a symlink swapped in after the Lstat was followed: %v", err)
+	}
+	// A plain replacement by another regular file is the same race.
+	dir2 := t.TempDir()
+	fb2, _ := NewFileStateBackend(dir2)
+	if err := fb2.Store([]byte("state")); err != nil {
+		t.Fatal(err)
+	}
+	fb2.afterLstat = func() {
+		path := filepath.Join(dir2, offlineStateFileName)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("replaced"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := fb2.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("a file replaced between check and open: %v", err)
+	}
+}
+
+func TestFileStateBackend_ADirectoryAtTheStatePathIsTamperedOnLoadAndAClearErrorOnStore(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, offlineStateFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fb, _ := NewFileStateBackend(dir)
+	if _, _, err := fb.Load(); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("Load: %v", err)
+	}
+	err := fb.Store([]byte("x"))
+	if err == nil || !strings.Contains(err.Error(), "not a regular file") || !strings.Contains(err.Error(), offlineStateFileName) {
+		t.Fatalf("Store onto a directory: %v", err)
+	}
+	// Nothing was written next to it.
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("Store left files behind: %v", entries)
+	}
+}

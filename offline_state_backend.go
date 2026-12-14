@@ -94,7 +94,9 @@ type FileStateBackend struct {
 	// syncDir flushes the directory after the rename; nil means syncDirectory.
 	// A field so a test can make it fail.
 	syncDir func(*os.Root) error
-	dir     string
+	// afterLstat runs between Load's Lstat and Open; a test swaps the file there.
+	afterLstat func()
+	dir        string
 }
 
 // NewFileStateBackend returns a backend that stores its record in dir. It
@@ -126,11 +128,24 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	if !info.Mode().IsRegular() {
 		return nil, false, fmt.Errorf("%w: the state file is not a regular file", ErrStateTampered)
 	}
+	if f.afterLstat != nil {
+		f.afterLstat()
+	}
 	file, err := root.Open(offlineStateFileName)
 	if err != nil {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
 	defer func() { _ = file.Close() }()
+	// Open follows a symlink that stays inside the root, and the path may have
+	// been swapped since the Lstat: the handle must be the very file that was
+	// checked, or it is not the state file.
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
+	}
+	if !os.SameFile(info, opened) {
+		return nil, false, fmt.Errorf("%w: the state file changed while it was being read", ErrStateTampered)
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxOfflineStateFileBytes+1))
 	if err != nil {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
@@ -155,6 +170,10 @@ func (f *FileStateBackend) Store(data []byte) error {
 		return fmt.Errorf("tamga: write offline state: %w", err)
 	}
 	defer func() { _ = root.Close() }()
+	if info, lerr := root.Lstat(offlineStateFileName); lerr == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("tamga: write offline state: %s is not a regular file; remove it and try again",
+			filepath.Join(f.dir, offlineStateFileName))
+	}
 	sweepStaleTemps(root, time.Now())
 	tmpName, err := writeTemp(root, data)
 	if err != nil {
