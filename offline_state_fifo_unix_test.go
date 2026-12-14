@@ -1,4 +1,4 @@
-//go:build unix
+//go:build darwin || dragonfly || freebsd || linux || netbsd || openbsd
 
 package tamga
 
@@ -117,4 +117,80 @@ func TestOfflineActivator_RecoversFromASymlinkAtTheStatePath(t *testing.T) {
 	if st, err := a.Status(); err != nil || st.State != OfflinePending {
 		t.Fatalf("Status after recovery = %+v, %v", st, err)
 	}
+}
+
+// A35: the lock file is never followed through a symlink (the target is not
+// created, truncated or locked) and a pipe in its place is refused without
+// blocking.
+func TestFileStateBackend_LockStateRefusesASymlinkOrAPipeAsTheLockFile(t *testing.T) {
+	t.Run("symlink", func(t *testing.T) {
+		dir := t.TempDir()
+		victim := filepath.Join(t.TempDir(), "victim")
+		if err := os.WriteFile(victim, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, filepath.Join(dir, stateLockFileName)); err != nil {
+			t.Fatal(err)
+		}
+		fb, _ := NewFileStateBackend(dir)
+		if unlock, err := fb.LockState(); err == nil {
+			unlock()
+			t.Fatal("LockState followed a symlink")
+		}
+		got, _ := os.ReadFile(victim) //nolint:gosec // a path the test made
+		if string(got) != "precious" {
+			t.Fatalf("the symlink's target was changed: %q", got)
+		}
+	})
+	t.Run("a symlink to a missing target creates nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "never")
+		if err := os.Symlink(target, filepath.Join(dir, stateLockFileName)); err != nil {
+			t.Fatal(err)
+		}
+		fb, _ := NewFileStateBackend(dir)
+		if unlock, err := fb.LockState(); err == nil {
+			unlock()
+			t.Fatal("LockState followed a dangling symlink")
+		}
+		if _, err := os.Lstat(target); err == nil {
+			t.Fatal("the symlink's target was created")
+		}
+	})
+	t.Run("pipe", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := syscall.Mkfifo(filepath.Join(dir, stateLockFileName), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fb, _ := NewFileStateBackend(dir)
+		done := make(chan error, 1)
+		go func() {
+			unlock, err := fb.LockState()
+			if err == nil {
+				unlock()
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("LockState accepted a pipe as the lock file")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("LockState blocked on a named pipe")
+		}
+	})
+	t.Run("a new lock file is private", func(t *testing.T) {
+		dir := t.TempDir()
+		fb, _ := NewFileStateBackend(dir)
+		unlock, err := fb.LockState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+		info, err := os.Lstat(filepath.Join(dir, stateLockFileName))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("lock file: %v, %v", info, err)
+		}
+	})
 }

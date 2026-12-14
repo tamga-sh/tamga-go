@@ -928,8 +928,17 @@ and set `OfflineConfig.State`. Calls inside one process are serialised. Every wr
 read-modify-write under an exclusive lock when the backend implements the optional `StateLocker`
 (`FileStateBackend` locks a `.offline-state.lock` file next to the record with flock or `LockFileEx`;
 `MemoryStateBackend` uses a mutex), so two processes or activators sharing one store never overwrite
-each other's update; `VerifyInstalled` only raises the stored time mark, on a freshly loaded record. A
-custom backend without `StateLocker` is only as safe as one activator at a time.
+each other's update; `VerifyInstalled` only raises the stored time mark, on a freshly loaded record, and
+reports the bundle it verified only if that record still holds it (a renewal that lands meanwhile is
+verified instead; a deactivation is `ErrOfflineBundleRevoked`). The lock file is created `0600`, never
+followed through a symlink, and must be a regular file; waiting for it gives up after ten seconds, and a
+file system that cannot lock (some network shares) is an error, not a silent no-op. Calls that change
+nothing (`PendingReceipts` with nothing stale, `DiscardPending` with nothing pending, a
+`ClearDeactivationReceipt` that matches nothing) never create the directory or the lock file, so they work
+on a read-only store. On platforms without file locks (solaris, aix, wasm, plan9) the file backend keeps
+the one-activator-at-a-time rule. `StateLocker` is not reentrant and `Load`/`Store` run under it; a
+backend that wraps another must forward `LockState`, and a custom `Store` must be atomic. A custom backend
+without `StateLocker` is only as safe as one activator at a time.
 
 **Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, a few
 milliseconds, depending on the hardware (three ML-DSA-87 verifications and two AES-GCM decryptions;

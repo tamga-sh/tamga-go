@@ -310,7 +310,7 @@ func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
 // DiscardPending drops the waiting activation or renewal request, so that the
 // next CreateRequest makes a new one. It does nothing when none is waiting.
 func (a *OfflineActivator) DiscardPending() error {
-	unlock, err := a.begin()
+	unlock, err := a.beginWhen(func(st offlineState) bool { return st.Pending != nil })
 	if err != nil {
 		return err
 	}
@@ -355,7 +355,11 @@ const receiptRemintAge = 7 * 24 * 3600
 // OFFLINE_REQUEST_EXPIRED to a request older than 30 days and an expired
 // receipt would leave its seat taken.
 func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
-	unlock, err := a.begin()
+	sys := a.clock() // the one clock read of this call
+	unlock, err := a.beginWhen(func(st offlineState) bool {
+		now := a.receiptNow(st, sys)
+		return slices.ContainsFunc(st.Receipts, func(r offlineReceipt) bool { return receiptIsStale(r, now) })
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +368,7 @@ func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, err = a.remintStaleReceipts(st)
+	st, err = a.remintStaleReceipts(st, sys)
 	if err != nil {
 		return nil, err
 	}
@@ -381,19 +385,28 @@ func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	return out, nil
 }
 
+// receiptNow is the trusted time a receipt is judged and minted against, not
+// the raw system clock, and without the rollback check: a clock set back must
+// neither re-mint a receipt on every call (everything would look future-dated)
+// nor hide the receipts.
+func (a *OfflineActivator) receiptNow(st offlineState, sys int64) int64 {
+	return max(sys, st.HighWater, a.memoHW)
+}
+
+func receiptIsStale(r offlineReceipt, now int64) bool {
+	return now-r.Created > receiptRemintAge || r.Created-now > pendingFutureSkewSeconds
+}
+
 // remintStaleReceipts replaces the request of every receipt older than
 // receiptRemintAge, or dated ahead of the trusted time, by a fresh one for the
 // same jti, licence and machine, and stores the record when anything changed.
 // A record that cannot be stored does not fail it: every receipt stays listable. The caller holds a.mu.
-func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, error) {
-	// The trusted time, not the raw system clock, and without the rollback
-	// check: a clock set back must neither re-mint a receipt on every call
-	// (everything would look future-dated) nor hide the receipts.
-	now := max(a.clock(), st.HighWater, a.memoHW)
+func (a *OfflineActivator) remintStaleReceipts(st offlineState, sys int64) (offlineState, error) {
+	now := a.receiptNow(st, sys)
 	receipts := slices.Clone(st.Receipts)
 	changed := false
 	for i, r := range receipts {
-		if now-r.Created <= receiptRemintAge && r.Created-now <= pendingFutureSkewSeconds {
+		if !receiptIsStale(r, now) {
 			continue
 		}
 		f, err := a.fields(OfflineDeactivate, r.LicenseID, r.MachineID, OfflineMachineInfo{}, now)
@@ -422,7 +435,9 @@ func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, e
 // Call it once that receipt has reached the server (the page confirmed the seat
 // is free). It does nothing when there is no such receipt.
 func (a *OfflineActivator) ClearDeactivationReceipt(jti string) error {
-	unlock, err := a.begin()
+	unlock, err := a.beginWhen(func(st offlineState) bool {
+		return slices.ContainsFunc(st.Receipts, func(r offlineReceipt) bool { return r.JTI == jti })
+	})
 	if err != nil {
 		return err
 	}
@@ -552,7 +567,7 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 	inst := st.Installed
 	if inst == nil {
 		if len(st.Receipts) > 0 {
-			if st, err = a.remintStaleReceipts(st); err != nil {
+			if st, err = a.remintStaleReceipts(st, a.clock()); err != nil {
 				return nil, err
 			}
 			return a.showAgain(OfflineDeactivate, st.Receipts[len(st.Receipts)-1].Text)
@@ -588,9 +603,23 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 // lock, held until the returned function runs: every read-modify-write of the
 // record happens under it so another activator's update is never lost.
 func (a *OfflineActivator) begin() (func(), error) {
+	return a.beginWhen(func(offlineState) bool { return true })
+}
+
+// beginWhen is begin for a call that writes only sometimes: the store's lock
+// is taken only when writes(record) says the call will change the record, so a
+// call with nothing to do never creates the state directory or the lock file
+// and works on a read-only store. The record is read once without the lock to
+// decide; the caller reads it again under whatever it holds, so a record that
+// changed in between is still handled correctly. A record that cannot be read
+// is left for the caller's own read to report.
+func (a *OfflineActivator) beginWhen(writes func(offlineState) bool) (func(), error) {
 	a.mu.Lock()
 	locker, ok := a.state.(StateLocker)
 	if !ok {
+		return a.mu.Unlock, nil
+	}
+	if st, found, err := a.load(); err == nil && (!found || !writes(st)) {
 		return a.mu.Unlock, nil
 	}
 	unlock, err := locker.LockState()
