@@ -3,6 +3,7 @@ package tamga_test
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,5 +166,59 @@ func TestOffline_FailedHighWaterWriteFailsClosed(t *testing.T) {
 	h.backend.failSave = errors.New("read-only file system")
 	if _, err := h.act.VerifyInstalled(); err == nil || !strings.Contains(err.Error(), "read-only") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestOffline_EveryPublicCallReadsTheClockAtMostOnce(t *testing.T) {
+	var reads atomic.Int64
+	h := newHarness(t, func(c *tamga.OfflineConfig) {
+		now := c.Clock
+		c.Clock = func() int64 { reads.Add(1); return now() }
+	})
+	check := func(name string, wantExactly1 bool, call func() error) {
+		t.Helper()
+		reads.Store(0)
+		err := call()
+		n := reads.Load()
+		if n > 1 || (wantExactly1 && n != 1) {
+			t.Errorf("%s read the clock %d times (err = %v)", name, n, err)
+		}
+	}
+	req := h.request(tamga.OfflineActivate)
+	bundle := h.bundle(req, longLived)
+	check("ImportBundle", true, func() error { _, e := h.act.ImportBundle(bundle); return e })
+	check("VerifyInstalled", true, func() error { _, e := h.act.VerifyInstalled(); return e })
+	check("TrustedNow", true, func() error { _, e := h.act.TrustedNow(); return e })
+	check("Status", true, func() error { _, e := h.act.Status(); return e })
+	check("PendingRequest", false, func() error { _, e := h.act.PendingRequest(); return e })
+	check("CreateRequest(renew)", true, func() error {
+		_, e := h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
+		return e
+	})
+	check("CreateRequest again", true, func() error {
+		_, e := h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
+		return e
+	})
+	check("CreateDeactivationReceipt", true, func() error { _, e := h.act.CreateDeactivationReceipt(); return e })
+	check("PendingReceipts", false, func() error { _, e := h.act.PendingReceipts(); return e })
+}
+
+// A clock that moves on every read must not make one call disagree with itself:
+// VerifyInstalled's expiry check and its high-water write use the same instant.
+func TestOffline_VerifyInstalledUsesOneInstantForExpiryAndTheTimeMark(t *testing.T) {
+	var tick atomic.Int64
+	tick.Store(t0)
+	h := newHarness(t, func(c *tamga.OfflineConfig) {
+		c.Clock = func() int64 { return tick.Add(100) }
+	})
+	h.install(func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0, 0), ExpiresAt: time.Unix(t0+100_000, 0)}
+	})
+	before := tick.Load()
+	if _, err := h.act.VerifyInstalled(); err != nil {
+		t.Fatal(err)
+	}
+	if got := tick.Load() - before; got != 100 {
+		t.Fatalf("the clock advanced %d, i.e. was read %d times", got, got/100)
 	}
 }

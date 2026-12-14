@@ -205,8 +205,10 @@ func (a *OfflineActivator) save(st offlineState, resetMark bool) error {
 
 // trustedNow is max(system time, high-water mark), or ErrClockRollback when the
 // system clock is behind the mark by more than the tolerance.
-func (a *OfflineActivator) trustedNow(st offlineState) (int64, error) {
-	sys := a.clock()
+//
+// sys is the one clock read of the public call that asks; a call never reads
+// the clock twice, so two checks inside it cannot disagree about the time.
+func (a *OfflineActivator) trustedNow(st offlineState, sys int64) (int64, error) {
 	hw := max(st.HighWater, a.memoHW)
 	if sys+a.tolerance < hw {
 		return 0, fmt.Errorf("%w: the clock reads %d, an earlier run saw %d", ErrClockRollback, sys, hw)
@@ -224,7 +226,7 @@ func (a *OfflineActivator) TrustedNow() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return a.trustedNow(st)
+	return a.trustedNow(st, a.clock())
 }
 
 // OfflineState says where this machine is in the offline flow.
@@ -372,7 +374,7 @@ func (a *OfflineActivator) showAgain(kind OfflineRequestKind, text string) (*Off
 	return requestFromText(kind, text, a.value, a.cfg.AccountID, a.cfg.PageBaseURL)
 }
 
-func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID string, info OfflineMachineInfo) (offlineRequestFields, error) {
+func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID string, info OfflineMachineInfo, now int64) (offlineRequestFields, error) {
 	nonce, err := newOfflineNonce()
 	if err != nil {
 		return offlineRequestFields{}, err
@@ -381,7 +383,7 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 		kind: kind, accountID: a.cfg.AccountID, productID: a.cfg.ProductID,
 		licenseID: licenseID, machineID: machineID,
 		fingerprint: a.value, scheme: a.scheme, source: a.source,
-		machine: info, nonce: nonce, iat: a.clock(), sdk: userAgent,
+		machine: info, nonce: nonce, iat: now, sdk: userAgent,
 	}, nil
 }
 
@@ -419,7 +421,8 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 		st = offlineState{V: offlineStateVersion}
 		a.memoHW = 0
 	}
-	if pending := st.livePending(a.clock()); pending != nil && pending.Kind == kind {
+	now := a.clock()
+	if pending := st.livePending(now); pending != nil && pending.Kind == kind {
 		return a.showAgain(kind, pending.Text)
 	}
 	licenseID, machineID := a.cfg.LicenseID, ""
@@ -429,7 +432,7 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 		}
 		licenseID, machineID = st.Installed.LicenseID, st.Installed.MachineID
 	}
-	f, err := a.fields(kind, licenseID, machineID, info)
+	f, err := a.fields(kind, licenseID, machineID, info, now)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +479,7 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 	if len(st.Receipts) >= maxOfflineReceipts {
 		return nil, ErrOfflineReceiptLimit
 	}
-	f, err := a.fields(OfflineDeactivate, inst.LicenseID, inst.MachineID, OfflineMachineInfo{})
+	f, err := a.fields(OfflineDeactivate, inst.LicenseID, inst.MachineID, OfflineMachineInfo{}, a.clock())
 	if err != nil {
 		return nil, err
 	}

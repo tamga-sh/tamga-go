@@ -142,7 +142,8 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 	if st.hasTombstone(payload.Meta.JTI) {
 		return nil, ErrOfflineBundleRevoked
 	}
-	pending := st.livePending(a.clock())
+	sys := a.clock() // the one clock read of this call
+	pending := st.livePending(sys)
 	if pending == nil {
 		return nil, ErrOfflineNoPendingRequest
 	}
@@ -166,7 +167,6 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 	// A fresh server-signed bundle is the evidence for the time, so an import
 	// does not consult the stored mark: it is the way out of a stuck
 	// ErrClockRollback. A bundle issued ahead of the system clock is still refused.
-	sys := a.clock()
 	if payload.Meta.IAT > sys+bundleIssuedSkewSeconds {
 		return nil, fmt.Errorf("%w: the bundle was issued after the system time", ErrFileNotYetValid)
 	}
@@ -210,7 +210,8 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if err != nil {
 		return nil, err
 	}
-	now, err := a.trustedNow(st)
+	sys := a.clock() // the one clock read of this call
+	now, err := a.trustedNow(st, sys)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +222,6 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 	if err != nil {
 		return nil, err
 	}
-	sys := a.clock()
 	if sys-st.HighWater >= highWaterPersistSeconds {
 		st.HighWater = sys
 		if err := a.save(st, false); err != nil {
