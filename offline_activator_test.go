@@ -29,7 +29,7 @@ const (
 )
 
 type harness struct {
-	t       *testing.T
+	t       testing.TB
 	key     *tamgatest.Key
 	keys    *tamga.SigningKeySet
 	now     *atomic.Int64
@@ -61,9 +61,12 @@ func (c *countingBackend) Store(b []byte) error {
 	return c.MemoryStateBackend.Store(b)
 }
 
-func newHarness(t *testing.T, mods ...func(*tamga.OfflineConfig)) *harness {
+func newHarness(t testing.TB, mods ...func(*tamga.OfflineConfig)) *harness {
 	t.Helper()
-	key := mustKey(t)
+	key, err := tamgatest.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	keys, err := tamgatest.KeySet(key)
 	if err != nil {
 		t.Fatal(err)

@@ -837,6 +837,10 @@ A bundle holds an ordinary encrypted `.lic` and `.machine`, checked by
 
 ```go
 keys, _ := tamga.NewSigningKeySetFromPublicKeys(compiledInPublicKey) // never fetched at runtime
+// NewSigningKeySetFromPublicKeys marks EVERY key it is given active, so every one of
+// them may sign an import. To keep a retired key that may still vouch for an
+// already installed bundle but never for a new one, build the set with
+// tamga.NewSigningKeySet and a SigningKey whose Attributes.Status is "retired".
 fp, _ := tamga.NewDetector("my-app").Detect()
 
 activator, err := tamga.NewOfflineActivator(tamga.OfflineConfig{
@@ -864,13 +868,19 @@ verified, err = activator.VerifyInstalled()
 ```
 
 `CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends.
-`DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one.
-`CreateDeactivationReceipt()` revokes the bundle locally **first**, then returns the receipt that
-frees the seat once the customer submits it. The receipt is kept apart from the pending request:
-asking again returns the same receipt, `PendingReceipt()` shows it again after a restart, a new
-activation does not touch it, and only `ClearDeactivationReceipt()` forgets it (call that once the
-page confirmed the seat is free). `Status()` says whether nothing, a request, a bundle or a
-deactivation is outstanding, and whether a receipt is still owed (`ReceiptOutstanding`).
+`DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one; a request
+also stops being answerable 30 days after it was created, and a bundle issued more than 5 minutes
+before its request is refused as not an answer to it.
+`CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the
+receipt that frees the seat once the customer submits it. Receipts are kept apart from the pending
+request, **one per deactivated bundle** (deactivate, activate again, deactivate again leaves two,
+because replacing an undelivered receipt would strand its seat). `PendingReceipts()` lists them
+after a restart (oldest first, each with the `JTI` of its bundle), a new activation does not touch
+them, and only `ClearDeactivationReceipt(jti)` forgets one (call it once the page confirmed that
+seat is free). With nothing installed, `CreateDeactivationReceipt()` shows the latest receipt again;
+at most 16 may wait, and a 17th deactivation fails with `ErrOfflineReceiptLimit` and leaves the
+installed bundle alone. `Status()` says whether nothing, a request, a bundle or a deactivation is
+outstanding, and whether a receipt is still owed (`ReceiptOutstanding`).
 
 The licence key never appears when an `OfflineConfig` or `*OfflineActivator` is printed, marshalled
 or logged (`fmt`, `encoding/json`, `log/slog` all show `[REDACTED]`). Read it from the environment or
@@ -890,13 +900,19 @@ the way out of a stuck `ErrClockRollback`:** an import does not consult the mark
 key, the account, the product and the fingerprint. It cannot be read, edited, or moved to another
 machine. A damaged record is `ErrStateTampered`, a missing one `ErrStateMissing`; the recovery is a
 new `CreateRequest(tamga.OfflineActivate, ...)` (the only call that starts over a damaged record,
-which also forgets the time mark, the revoked-bundle list and any owed receipt), and the server
-reuses the machine's seat. The default `FileStateBackend` writes atomically (file 0600, directory
+and it is the same as deleting the file: the time mark, the revoked-bundle list and every owed
+receipt are lost, so a lost receipt's seat has to be freed by the vendor in the console), and the
+server reuses the machine's seat. The default `FileStateBackend` writes atomically (file 0600, directory
 0700, created on the first write) in the platform's data directory (`DefaultOfflineStateDir`; on iOS
 and Android pass a directory). It refuses a symlinked or oversize (over 2 MiB) state file. To keep it somewhere else, for
 example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
 and set `OfflineConfig.State`. Calls inside one process are serialised; two processes sharing one
 store are not coordinated.
+
+**Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, about 4 ms
+on a laptop (three ML-DSA-87 verifications and two AES-GCM decryptions; see
+`BenchmarkOffline_VerifyInstalled`). Call it at start-up and before a gated feature, not per
+request, and keep the result in your application until `Bundle.ExpiresAt`.
 
 **Order of checks on import.** The bundle's signature (ML-DSA-87, context `tamga/offline-bundle/v1`)
 is verified against your compiled-in keys before anything inside is decoded; only a key the set
