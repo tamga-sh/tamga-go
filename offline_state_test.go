@@ -1,0 +1,267 @@
+package tamga
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func testSealer() offlineStateSealer {
+	return offlineStateSealer{licenseKey: "LK", accountID: testAcct, productID: testProd, fingerprint: "fp"}
+}
+
+func TestOfflineState_SealOpenRoundTrip(t *testing.T) {
+	st := offlineState{
+		V:          offlineStateVersion,
+		Pending:    &offlinePending{Kind: OfflineActivate, Nonce: "n", Digest: "d", Created: 5},
+		Installed:  &offlineInstalled{Bundle: "b", JTI: "j", IAT: 1, EXP: 2, LicenseID: testLic, MachineID: testMach},
+		HighWater:  99,
+		Tombstones: []string{"x"},
+		Writes:     3,
+	}
+	blob, err := testSealer().seal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := testSealer().open(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HighWater != 99 || got.Installed.JTI != "j" || got.Pending.Digest != "d" || got.Writes != 3 {
+		t.Fatalf("round trip = %+v", got)
+	}
+	if bytes.Contains(blob, []byte("pending")) || bytes.Contains(blob, []byte("high_water")) {
+		t.Fatal("sealed blob leaks plaintext structure")
+	}
+}
+
+func TestOfflineState_FreshNonceEveryWrite(t *testing.T) {
+	st := offlineState{V: offlineStateVersion}
+	a, _ := testSealer().seal(st)
+	b, _ := testSealer().seal(st)
+	if bytes.Equal(a[:12], b[:12]) || bytes.Equal(a, b) {
+		t.Fatal("two seals share a nonce")
+	}
+}
+
+func TestOfflineState_TamperIsDetected(t *testing.T) {
+	blob, _ := testSealer().seal(offlineState{V: offlineStateVersion, HighWater: 7})
+	for i := range blob {
+		bad := bytes.Clone(blob)
+		bad[i] ^= 0x01
+		if _, err := testSealer().open(bad); !errors.Is(err, ErrStateTampered) {
+			t.Fatalf("flipping byte %d: err = %v, want ErrStateTampered", i, err)
+		}
+	}
+	if _, err := testSealer().open(blob[:5]); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("truncated: %v", err)
+	}
+	if _, err := testSealer().open(nil); !errors.Is(err, ErrStateTampered) {
+		t.Fatalf("empty: %v", err)
+	}
+}
+
+func TestOfflineState_BoundToKeyAccountProductFingerprint(t *testing.T) {
+	blob, _ := testSealer().seal(offlineState{V: offlineStateVersion})
+	for name, mutate := range map[string]func(*offlineStateSealer){
+		"licence key": func(s *offlineStateSealer) { s.licenseKey = "other" },
+		"account":     func(s *offlineStateSealer) { s.accountID = testLic },
+		"product":     func(s *offlineStateSealer) { s.productID = testLic },
+		"fingerprint": func(s *offlineStateSealer) { s.fingerprint = "other" },
+	} {
+		s := testSealer()
+		mutate(&s)
+		if _, err := s.open(blob); !errors.Is(err, ErrStateTampered) {
+			t.Errorf("%s: err = %v, want ErrStateTampered", name, err)
+		}
+	}
+}
+
+func TestOfflineState_RejectsAuthenticButMalformedRecords(t *testing.T) {
+	s := testSealer()
+	for name, st := range map[string]offlineState{
+		"wrong version": {V: 2},
+		"pending kind":  {V: offlineStateVersion, Pending: &offlinePending{Kind: "bogus"}},
+	} {
+		blob, err := s.seal(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.open(blob); !errors.Is(err, ErrStateTampered) {
+			t.Errorf("%s: err = %v, want ErrStateTampered", name, err)
+		}
+	}
+	// Valid ciphertext of non-JSON and of JSON with an unknown member.
+	for name, plain := range map[string]string{"not json": "nope", "unknown member": `{"v":1,"extra":1}`, "trailing": `{"v":1} {}`} {
+		blob, err := s.sealBytes([]byte(plain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.open(blob); !errors.Is(err, ErrStateTampered) {
+			t.Errorf("%s: err = %v, want ErrStateTampered", name, err)
+		}
+	}
+}
+
+func TestOfflineState_TombstonesKeepTheLast16(t *testing.T) {
+	var st offlineState
+	for i := 0; i < 20; i++ {
+		st = st.withTombstone(string(rune('a' + i)))
+	}
+	if len(st.Tombstones) != 16 || st.Tombstones[0] != "e" || st.Tombstones[15] != "t" {
+		t.Fatalf("tombstones = %v", st.Tombstones)
+	}
+	if !st.hasTombstone("t") || st.hasTombstone("a") {
+		t.Fatal("hasTombstone is wrong")
+	}
+}
+
+func TestMemoryStateBackend(t *testing.T) {
+	var m MemoryStateBackend
+	if _, found, err := m.Load(); found || err != nil {
+		t.Fatalf("empty load = %v, %v", found, err)
+	}
+	data := []byte("abc")
+	if err := m.Store(data); err != nil {
+		t.Fatal(err)
+	}
+	data[0] = 'X'
+	got, found, err := m.Load()
+	if !found || err != nil || string(got) != "abc" {
+		t.Fatalf("load = %q %v %v", got, found, err)
+	}
+	got[0] = 'Y'
+	again, _, _ := m.Load()
+	if string(again) != "abc" {
+		t.Fatal("Load hands out the internal slice")
+	}
+}
+
+func TestFileStateBackend_StoreLoadAtomicAndPrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "a", "b")
+	fb, err := NewFileStateBackend(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, found, loadErr := fb.Load(); found || loadErr != nil {
+		t.Fatalf("empty load = %v, %v", found, loadErr)
+	}
+	if err = fb.Store([]byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	if err = fb.Store([]byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := fb.Load()
+	if err != nil || !found || string(got) != "two" {
+		t.Fatalf("load = %q %v %v", got, found, err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("directory holds %d entries, want only the record: %v", len(entries), entries)
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(filepath.Join(dir, offlineStateFileName))
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %v, want 0600", info.Mode().Perm())
+		}
+		dinfo, _ := os.Stat(dir)
+		if dinfo.Mode().Perm() != 0o700 {
+			t.Fatalf("dir mode = %v, want 0700", dinfo.Mode().Perm())
+		}
+	}
+}
+
+func TestFileStateBackend_LeftoverTempFileIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	fb, _ := NewFileStateBackend(dir)
+	if err := fb.Store([]byte("good")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".state-12345.tmp"), []byte("half-written"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, _, _ := fb.Load()
+	if string(got) != "good" {
+		t.Fatalf("load = %q", got)
+	}
+	if err := fb.Store([]byte("next")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := fb.Load(); string(got) != "next" {
+		t.Fatalf("load after store = %q", got)
+	}
+}
+
+func TestFileStateBackend_Errors(t *testing.T) {
+	if _, err := NewFileStateBackend(""); !errors.Is(err, ErrOfflineConfig) {
+		t.Fatalf("empty dir: %v", err)
+	}
+	file := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileStateBackend(filepath.Join(file, "sub")); err == nil {
+		t.Fatal("a directory below a regular file was accepted")
+	}
+	fb, _ := NewFileStateBackend(t.TempDir())
+	if err := os.Mkdir(filepath.Join(fb.dir, offlineStateFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fb.Load(); err == nil {
+		t.Fatal("reading a directory as the record succeeded")
+	}
+	if err := fb.Store([]byte("x")); err == nil {
+		t.Fatal("renaming a file over a directory succeeded")
+	}
+	if entries, _ := os.ReadDir(fb.dir); len(entries) != 1 {
+		t.Fatalf("failed store left %d entries behind", len(entries))
+	}
+}
+
+func TestDefaultOfflineStateDir_PerPlatform(t *testing.T) {
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+	home := func() (string, error) { return "/home/u", nil }
+	sub := filepath.Join("tamga", testAcct, testProd)
+	cases := []struct {
+		goos string
+		env  map[string]string
+		want string
+	}{
+		{"linux", map[string]string{"XDG_DATA_HOME": "/xdg"}, filepath.Join("/xdg", sub)},
+		{"linux", nil, filepath.Join("/home/u", ".local", "share", sub)},
+		{"linux", map[string]string{"XDG_DATA_HOME": "relative"}, filepath.Join("/home/u", ".local", "share", sub)},
+		{"darwin", nil, filepath.Join("/home/u", "Library", "Application Support", sub)},
+		{"windows", map[string]string{"LOCALAPPDATA": `C:\Users\u\AppData\Local`}, filepath.Join(`C:\Users\u\AppData\Local`, sub)},
+	}
+	for _, c := range cases {
+		got, err := defaultOfflineStateDir(c.goos, env(c.env), home, testAcct, testProd)
+		if err != nil || got != c.want {
+			t.Errorf("%s %v: got %q, %v; want %q", c.goos, c.env, got, err, c.want)
+		}
+	}
+	for _, goos := range []string{"ios", "android"} {
+		if _, err := defaultOfflineStateDir(goos, env(nil), home, testAcct, testProd); !errors.Is(err, ErrOfflineConfig) {
+			t.Errorf("%s: err = %v, want ErrOfflineConfig (no default directory)", goos, err)
+		}
+	}
+	if _, err := defaultOfflineStateDir("windows", env(nil), home, testAcct, testProd); !errors.Is(err, ErrOfflineConfig) {
+		t.Errorf("windows without LOCALAPPDATA: %v", err)
+	}
+	failHome := func() (string, error) { return "", errors.New("no home") }
+	if _, err := defaultOfflineStateDir("linux", env(nil), failHome, testAcct, testProd); err == nil {
+		t.Error("missing home was accepted")
+	}
+	for _, bad := range []string{"../x", "", strings.Repeat("a", 36)} {
+		if _, err := defaultOfflineStateDir("linux", env(nil), home, bad, testProd); !errors.Is(err, ErrOfflineConfig) {
+			t.Errorf("account %q accepted: %v", bad, err)
+		}
+	}
+	if got, err := DefaultOfflineStateDir(testAcct, testProd); runtime.GOOS != "ios" && runtime.GOOS != "android" && (err != nil || !strings.HasSuffix(got, sub)) {
+		t.Errorf("DefaultOfflineStateDir = %q, %v", got, err)
+	}
+}

@@ -1,0 +1,140 @@
+package tamga
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+
+	internalcrypto "github.com/tamga-sh/tamga-go/internal/crypto"
+)
+
+const (
+	offlineStateVersion   = 1
+	offlineStateAAD       = "tamga-offline-state/v1"
+	offlineStateNonceSize = 12
+	maxOfflineTombstones  = 16
+)
+
+// offlineState is the plaintext of the sealed record. Its layout is private to
+// this SDK: other SDKs seal their own, and nothing reads it across languages.
+type offlineState struct {
+	Pending    *offlinePending   `json:"pending,omitempty"`
+	Installed  *offlineInstalled `json:"installed,omitempty"`
+	Tombstones []string          `json:"tombstones"`
+	V          int               `json:"v"`
+	HighWater  int64             `json:"high_water"`
+	Writes     uint64            `json:"writes"`
+}
+
+// offlinePending is the request waiting for its answer. Digest is the lower-case
+// hex SHA-256 of the request text.
+type offlinePending struct {
+	Kind    OfflineRequestKind `json:"kind"`
+	Nonce   string             `json:"nonce"`
+	Digest  string             `json:"digest"`
+	Created int64              `json:"created"`
+}
+
+// offlineInstalled is the bundle in force, kept as the signed text so every
+// start re-verifies it instead of trusting a stored verdict.
+type offlineInstalled struct {
+	Bundle    string `json:"bundle"`
+	JTI       string `json:"jti"`
+	LicenseID string `json:"license_id"`
+	MachineID string `json:"machine_id"`
+	IAT       int64  `json:"iat"`
+	EXP       int64  `json:"exp"`
+}
+
+func (s offlineState) withTombstone(jti string) offlineState {
+	t := append(slices.Clone(s.Tombstones), jti)
+	if len(t) > maxOfflineTombstones {
+		t = t[len(t)-maxOfflineTombstones:]
+	}
+	s.Tombstones = t
+	return s
+}
+
+func (s offlineState) hasTombstone(jti string) bool {
+	for _, have := range s.Tombstones {
+		if constantTimeEqual(have, jti) {
+			return true
+		}
+	}
+	return false
+}
+
+// offlineStateSealer seals and opens the record with AES-256-GCM under a key
+// derived from the licence key, so the file is useless without it and cannot be
+// edited, nor moved to another account, product or machine.
+type offlineStateSealer struct {
+	licenseKey  string
+	accountID   string
+	productID   string
+	fingerprint string
+}
+
+func (z offlineStateSealer) key() ([32]byte, error) {
+	return internalcrypto.DeriveOfflineStateKey(z.licenseKey, z.accountID, z.productID, z.fingerprint)
+}
+
+func (z offlineStateSealer) seal(st offlineState) ([]byte, error) {
+	plain, err := json.Marshal(st)
+	if err != nil {
+		return nil, fmt.Errorf("tamga: encode offline state: %w", err)
+	}
+	return z.sealBytes(plain)
+}
+
+// sealBytes returns nonce || ciphertext || tag with a fresh random nonce.
+func (z offlineStateSealer) sealBytes(plain []byte) ([]byte, error) {
+	key, err := z.key()
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, offlineStateNonceSize)
+	if _, randErr := rand.Read(nonce); randErr != nil {
+		return nil, fmt.Errorf("tamga: offline state nonce: %w", randErr)
+	}
+	sealed, err := internalcrypto.SealAESGCMWithAAD(key, nonce, plain, []byte(offlineStateAAD))
+	if err != nil {
+		return nil, err
+	}
+	return append(nonce, sealed...), nil
+}
+
+// open decrypts and strictly decodes a record. Every failure is ErrStateTampered:
+// to the caller a damaged file and a forged one are the same thing.
+func (z offlineStateSealer) open(blob []byte) (offlineState, error) {
+	var zero offlineState
+	if len(blob) < offlineStateNonceSize+16 {
+		return zero, fmt.Errorf("%w: record too short", ErrStateTampered)
+	}
+	key, err := z.key()
+	if err != nil {
+		return zero, err
+	}
+	plain, openErr := internalcrypto.OpenAESGCMWithAAD(key, blob[:offlineStateNonceSize], blob[offlineStateNonceSize:], []byte(offlineStateAAD))
+	if openErr != nil {
+		return zero, fmt.Errorf("%w: the record does not open", ErrStateTampered)
+	}
+	dec := json.NewDecoder(bytes.NewReader(plain))
+	dec.DisallowUnknownFields()
+	var st offlineState
+	if decErr := dec.Decode(&st); decErr != nil {
+		return zero, fmt.Errorf("%w: malformed record", ErrStateTampered)
+	}
+	if _, tokErr := dec.Token(); tokErr != io.EOF {
+		return zero, fmt.Errorf("%w: trailing data in the record", ErrStateTampered)
+	}
+	if st.V != offlineStateVersion {
+		return zero, fmt.Errorf("%w: unsupported record version %d", ErrStateTampered, st.V)
+	}
+	if p := st.Pending; p != nil && p.Kind != OfflineActivate && p.Kind != OfflineRenew && p.Kind != OfflineDeactivate {
+		return zero, fmt.Errorf("%w: unknown pending kind", ErrStateTampered)
+	}
+	return st, nil
+}
