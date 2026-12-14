@@ -101,14 +101,17 @@ func (f offlineRequestFields) validate() error {
 	default:
 		return offlineConfigErr("unknown request kind %q", f.kind)
 	}
-	for name, id := range map[string]string{"account_id": f.accountID, "product_id": f.productID} {
-		if !isCanonicalUUID(id) {
-			return offlineConfigErr("%s must be a lower-case canonical UUID", name)
-		}
-	}
-	for name, id := range map[string]string{"license_id": f.licenseID, "machine_id": f.machineID} {
-		if id != "" && !isCanonicalUUID(id) {
-			return offlineConfigErr("%s must be a lower-case canonical UUID", name)
+	// A slice, not a map: the first offending id is named, the same one every time.
+	for _, e := range []struct {
+		name     string
+		id       string
+		optional bool
+	}{
+		{"account_id", f.accountID, false}, {"product_id", f.productID, false},
+		{"license_id", f.licenseID, true}, {"machine_id", f.machineID, true},
+	} {
+		if (e.id != "" || !e.optional) && !isCanonicalUUID(e.id) {
+			return offlineConfigErr("%s must be a lower-case canonical UUID", e.name)
 		}
 	}
 	if n := len(f.fingerprint); n < 1 || n > maxOfflineFingerprint || !utf8.ValidString(f.fingerprint) {

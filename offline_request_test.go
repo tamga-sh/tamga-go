@@ -74,12 +74,12 @@ func TestEncodeOfflineRequest_OptionalMembers(t *testing.T) {
 
 func TestEncodeOfflineRequest_StringEscapingMatchesSerde(t *testing.T) {
 	f := goodFields()
-	f.machine = OfflineMachineInfo{Name: "a\"b\\c\n\t\r\b\f\x01<>& é\x7f"}
+	f.machine = OfflineMachineInfo{Name: "a\"b\\c\n\t\r\b\f\x01<>&\u2028\u2029é\x7f"}
 	got, err := f.encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `"name":"a\"b\\c\n\t\r\b\f\u0001<>&` + " é\x7f" + `"`
+	want := `"name":"a\"b\\c\n\t\r\b\f\u0001<>&` + "\u2028\u2029é\x7f" + `"`
 	if !strings.Contains(string(got), want) {
 		t.Fatalf("got %s, want it to contain %s", got, want)
 	}
@@ -202,5 +202,16 @@ func TestNewOfflineNonce_IsRandom32Bytes(t *testing.T) {
 	raw, err := base64.RawURLEncoding.DecodeString(a)
 	if err != nil || len(raw) != 32 || a == b {
 		t.Fatalf("nonce = %q (%d bytes, err %v), second %q", a, len(raw), err, b)
+	}
+}
+
+func TestOfflineRequestValidate_NamesTheSameIDEveryTime(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		f := goodFields()
+		f.accountID, f.productID = "bad", "bad"
+		_, err := f.encode()
+		if err == nil || !strings.Contains(err.Error(), "account_id") {
+			t.Fatalf("run %d: err = %v, want it to name account_id first", i, err)
+		}
 	}
 }
