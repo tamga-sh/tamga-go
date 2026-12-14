@@ -103,6 +103,9 @@ type FileStateBackend struct {
 	// rename moves the temp file over the record; nil means os.Root.Rename. A
 	// field so a test can make it fail.
 	rename func(root *os.Root, from, to string) error
+	// open opens the state file; nil means openStateFile. A field so a test can
+	// make it fail.
+	open func(dir string, root *os.Root, name string) (*os.File, error)
 	// afterLstat runs between Load's Lstat and its open; a test swaps the file there.
 	afterLstat func()
 	dir        string
@@ -149,10 +152,21 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	// a regular file. It is never compared with the Lstat result: a concurrent
 	// Store renames a new record over the old one, which is legitimate, and an
 	// inode number can be reused.
-	file, err := openStateFile(f.dir, root, offlineStateFileName)
+	open := f.open
+	if open == nil {
+		open = openStateFile
+	}
+	file, err := open(f.dir, root, offlineStateFileName)
 	if err != nil {
+		// An open errno says "tampered" only when a fresh Lstat confirms the
+		// entry is no regular file any more. A regular file that fails to open
+		// (a flaky FUSE or network mount: ENXIO, ENODEV, EOPNOTSUPP, EIO, even a
+		// spurious ELOOP) is a backend error: tampered triggers the activation
+		// recovery, which overwrites the installed bundle and the receipts.
 		if isSymlinkOpenError(err) {
-			return nil, false, fmt.Errorf("%w: the state file is a symbolic link", ErrStateTampered)
+			if again, lerr := root.Lstat(offlineStateFileName); lerr == nil && !again.Mode().IsRegular() {
+				return nil, false, fmt.Errorf("%w: the state file is a symbolic link", ErrStateTampered)
+			}
 		}
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, false, nil

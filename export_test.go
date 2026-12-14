@@ -2,6 +2,7 @@ package tamga
 
 import (
 	"encoding/json"
+	"os"
 	"testing"
 )
 
@@ -33,3 +34,12 @@ func RewriteOfflineState(t *testing.T, a *OfflineActivator, edit func(map[string
 		t.Fatal(err)
 	}
 }
+
+// FailStateOpen makes every open of the state file fail with err, as a flaky
+// mount would, while the file itself stays a regular file on disk.
+func FailStateOpen(fb *FileStateBackend, err error) {
+	fb.open = func(string, *os.Root, string) (*os.File, error) { return nil, err }
+}
+
+// RestoreStateOpen puts the real open back.
+func RestoreStateOpen(fb *FileStateBackend) { fb.open = nil }
