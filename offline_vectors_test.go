@@ -58,21 +58,30 @@ type vectorBundleAnswer struct {
 		} `json:"attributes"`
 	} `json:"data"`
 	Meta struct {
-		IAT int64  `json:"iat"`
 		EXP *int64 `json:"exp"`
 		JTI string `json:"jti"`
 		KID string `json:"kid"`
+		IAT int64  `json:"iat"`
 	} `json:"meta"`
 }
 
-func readJSONFile(t *testing.T, path string, into any) {
+const offlineVectorDir = "testdata/offline-vectors"
+
+// readVectorFile decodes one file below the vector folder; os.Root keeps a
+// name from leaving it.
+func readVectorFile(t *testing.T, name string, into any) {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	root, err := os.OpenRoot(offlineVectorDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	raw, err := root.ReadFile(name)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := json.Unmarshal(raw, into); err != nil {
-		t.Fatalf("%s: %v", path, err)
+		t.Fatalf("%s: %v", name, err)
 	}
 }
 
@@ -91,7 +100,7 @@ func vectorRequests(t *testing.T) (accountID, productID string, byName map[strin
 			Digest string `json:"digest"`
 		} `json:"cases"`
 	}
-	readJSONFile(t, "testdata/offline-vectors/offline-request-v1.json", &f)
+	readVectorFile(t, "offline-request-v1.json", &f)
 	byName = map[string]bundleVectorRequest{}
 	for _, c := range f.Cases {
 		if c.Inputs == nil {
@@ -142,7 +151,7 @@ func pendFor(t *testing.T, a *tamga.OfflineActivator, kind tamga.OfflineRequestK
 
 func TestOfflineBundleVectors(t *testing.T) {
 	var f bundleVectorFile
-	readJSONFile(t, "testdata/offline-vectors/offline-bundle-v1.json", &f)
+	readVectorFile(t, "offline-bundle-v1.json", &f)
 	_, _, requests := vectorRequests(t)
 	if len(f.Cases) == 0 {
 		t.Fatal("no bundle vectors")

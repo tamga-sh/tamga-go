@@ -3,6 +3,7 @@ package tamga_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -212,7 +213,9 @@ func TestOffline_ImportWithoutAnyRequest(t *testing.T) {
 
 func TestOffline_MismatchedAnswers(t *testing.T) {
 	cases := map[string]func(*tamgatest.OfflineBundleSpec){
-		"nonce":  func(s *tamgatest.OfflineBundleSpec) { s.RequestNonce = "AAAA" },
+		"nonce": func(s *tamgatest.OfflineBundleSpec) {
+			s.RequestNonce = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, 32))
+		},
 		"digest": func(s *tamgatest.OfflineBundleSpec) { s.RequestDigest = strings.Repeat("0", 64) },
 		"kind":   func(s *tamgatest.OfflineBundleSpec) { s.Kind = "renew" },
 	}

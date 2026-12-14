@@ -32,17 +32,17 @@ type requestVectorCase struct {
 type requestVectorInputs struct {
 	LicenseID       *string `json:"license_id"`
 	MachineID       *string `json:"machine_id"`
+	Kind            string  `json:"kind"`
+	AccountID       string  `json:"account_id"`
+	ProductID       string  `json:"product_id"`
+	Fingerprint     string  `json:"fingerprint"`
+	Nonce           string  `json:"nonce"`
+	SDK             string  `json:"sdk"`
 	FingerprintMeta struct {
-		Scheme string  `json:"scheme"`
 		Source *string `json:"source"`
+		Scheme string  `json:"scheme"`
 	} `json:"fingerprint_meta"`
-	Kind        string `json:"kind"`
-	AccountID   string `json:"account_id"`
-	ProductID   string `json:"product_id"`
-	Fingerprint string `json:"fingerprint"`
-	Nonce       string `json:"nonce"`
-	SDK         string `json:"sdk"`
-	Machine     struct {
+	Machine struct {
 		Name     string `json:"name"`
 		Hostname string `json:"hostname"`
 		Platform string `json:"platform"`
