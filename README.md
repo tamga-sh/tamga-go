@@ -921,7 +921,9 @@ server reuses the machine's seat. **A wrong licence key looks exactly like damag
 cannot be opened, which is `ErrStateTampered`, so a mis-set key followed by a new activation request
 silently drops the receipts and the revoked-bundle list. Check the key before you recover. The default `FileStateBackend` writes atomically (file 0600, directory
 0700, created on the first write) in the platform's data directory (`DefaultOfflineStateDir`; on iOS
-and Android pass a directory). The directory is made absolute when the backend is built. A symlink at the state path is damage that
+and Android pass a directory) as `offline-state-go-v1.bin`: every SDK names its own file, so two SDKs
+on one host for the same account and product never open each other's record (the key derivation is
+the same, the record layout is not). The directory is made absolute when the backend is built. A symlink at the state path is damage that
 a new activation request replaces; a directory, pipe, socket or device there is never deleted: remove
 it yourself. It refuses a symlink, a directory, a named pipe or any other non-regular file, and an oversize (over
 2 MiB) one, judged on the opened handle; a file replaced by another process's write is not damage. To keep it somewhere else, for

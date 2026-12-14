@@ -266,7 +266,7 @@ func TestOffline_TamperedRecoveryAlsoResetsTheInProcessTimeMark(t *testing.T) {
 // "repairs" by deleting someone's directory.
 func TestOffline_ADirectoryAtTheStatePathIsReportedAndNeverDeletedEvenByRecovery(t *testing.T) {
 	dir := t.TempDir()
-	keep := filepath.Join(dir, "offline-state.bin")
+	keep := filepath.Join(dir, "offline-state-go-v1.bin")
 	if err := os.MkdirAll(filepath.Join(keep, "precious"), 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -444,7 +444,7 @@ func TestOffline_FileBackendEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	raw, err := root.ReadFile("offline-state.bin")
+	raw, err := root.ReadFile("offline-state-go-v1.bin")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +469,7 @@ func TestOffline_DefaultStateDirectory(t *testing.T) {
 	if !strings.HasPrefix(dir, home) {
 		t.Fatalf("default dir %s is not under the test home", dir)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "offline-state.bin")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "offline-state-go-v1.bin")); err != nil {
 		t.Fatalf("no state file in the default dir: %v", err)
 	}
 }
