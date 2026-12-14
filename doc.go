@@ -36,6 +36,16 @@
 // only; see its package documentation and the README's "Testing your
 // integration" section.
 //
+// # Offline activation
+//
+// OfflineActivator runs the air-gapped activation flow: CreateRequest builds a
+// tor1 request for the customer to carry to the offline activation page,
+// ImportBundle installs the signed bundle that comes back, VerifyInstalled
+// re-verifies it at every start against a trusted time that a set-back system
+// clock cannot move, and CreateDeactivationReceipt hands the seat back. The
+// state is sealed (StateBackend, FileStateBackend). See the README's "Offline
+// activation" section.
+//
 // # Authentication
 //
 // Authentication is enforced server-side on every endpoint this package

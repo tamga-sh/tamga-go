@@ -20,11 +20,12 @@
 package crypto
 
 import (
+	"crypto/hkdf"
 	"crypto/sha256"
 	"fmt"
 	"io"
 
-	"golang.org/x/crypto/hkdf"
+	xhkdf "golang.org/x/crypto/hkdf"
 )
 
 // machineFileKeySalt is the fixed HKDF salt for machine-file key
@@ -45,7 +46,7 @@ const (
 // No fingerprint is involved — a license file is not bound to a machine.
 func DeriveLicenseFileKey(licenseKey string) ([32]byte, error) {
 	var key [32]byte
-	reader := hkdf.New(sha256.New, []byte(licenseKey), []byte(licenseFileKeySalt), []byte(licenseFileKeyInfo))
+	reader := xhkdf.New(sha256.New, []byte(licenseKey), []byte(licenseFileKeySalt), []byte(licenseFileKeyInfo))
 	if _, err := io.ReadFull(reader, key[:]); err != nil {
 		return key, fmt.Errorf("tamga: hkdf-sha256: %w", err)
 	}
@@ -60,9 +61,27 @@ func DeriveLicenseFileKey(licenseKey string) ([32]byte, error) {
 // test for that property.
 func DeriveMachineFileKey(licenseKey, fingerprint string) ([32]byte, error) {
 	var key [32]byte
-	reader := hkdf.New(sha256.New, []byte(licenseKey), []byte(machineFileKeySalt), []byte(fingerprint))
+	reader := xhkdf.New(sha256.New, []byte(licenseKey), []byte(machineFileKeySalt), []byte(fingerprint))
 	if _, err := io.ReadFull(reader, key[:]); err != nil {
 		return key, fmt.Errorf("tamga: hkdf-sha256: %w", err)
 	}
+	return key, nil
+}
+
+const offlineStateKeySalt = "tamga:offline-state-v1"
+
+// DeriveOfflineStateKey derives the AES-256-GCM key that seals the local
+// offline-activation state record: HKDF-SHA256 with the licence key as input
+// keying material, a fixed salt, and info = account_id 0x00 product_id 0x00
+// fingerprint, so a record opens only for one (account, product, machine)
+// holding the licence key. It uses the standard library's crypto/hkdf.
+func DeriveOfflineStateKey(licenseKey, accountID, productID, fingerprint string) ([32]byte, error) {
+	var key [32]byte
+	info := accountID + "\x00" + productID + "\x00" + fingerprint
+	derived, err := hkdf.Key(sha256.New, []byte(licenseKey), []byte(offlineStateKeySalt), info, len(key))
+	if err != nil {
+		return key, fmt.Errorf("tamga: hkdf-sha256: %w", err)
+	}
+	copy(key[:], derived)
 	return key, nil
 }

@@ -44,6 +44,8 @@ tamga-go/
 ├── checkout_machine.go         # .machine parse/verify — ML-DSA-87 + HKDF
 ├── signing_key.go              # signing-keys resource, KeyID(kid) derivation, SigningKeySet
 ├── checkout_key_set.go         # VerifyWithKeySet for both file types — survives key rotation
+├── offline.go, offline_*.go    # offline (air-gapped) activation, module 21: OfflineActivator, tor1 request builder,
+│                               # sealed state + StateBackend/FileStateBackend, .tamga bundle import/verify
 ├── proof.go                    # offline proof generation (the v3 verifier is proof_v3.go)
 ├── errors.go                   # JSON:API Error/ErrorResponse, APIError Is/As
 │
@@ -146,6 +148,13 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   findings in `hardware_windows.go` are the unavoidable pointer casts of two Windows calls; a
   file-scoped G103 exclusion for that one file in `.golangci.yml` is an owner decision of 2026-12-02
   (the file's comment records the reason and the condition to revisit). Do not widen it.
+- **Offline activation is pinned by `testdata/offline-vectors/`, not by this SDK.** Byte-for-byte `cp` copies of the
+  API's `offline-request-v1.json` / `offline-bundle-v1.json` (`PROVENANCE.md` has the source sha, the hashes and the
+  re-check rule; never `git show > file`, never regenerate or edit). `offline_request_vectors_test.go` demands the
+  request builder be byte-equal to every `build_exact` vector (A13); `offline_vectors_test.go` runs every bundle vector
+  through `OfflineActivator`. The size cap is checked on the raw
+  bundle text (before any trimming), and nonce/digest/iat/exp shape rules sit in `offlineBundlePayload.checkShape`,
+  before the pending-request match.
 - **The server rates the fingerprint; the SDK only reads the rating** (`tamga-api` 0.5.2). A machine
   carries `FingerprintScheme`, `FingerprintSource`, `FingerprintStrength` and `FingerprintBelowMinimum`;
   a policy carries `FingerprintMinStrength`; `GET /machines` takes `filter[fingerprint_strength]` as ONE

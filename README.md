@@ -826,6 +826,165 @@ fmt.Println("proof valid:", err == nil, payload != nil)
 Proofs of the earlier generations (`"v1x0."` and `"v2."`) are refused as malformed; there is no
 fallback verifier.
 
+## Offline activation
+
+For a device that never reaches the Internet. The device shows a request, the customer carries it
+to the **offline activation page** on any connected phone or computer (types the licence key,
+downloads a `.tamga` bundle), and carries the bundle back, on a USB stick if need be. The same
+exchange renews an expiring bundle and hands a seat back. `OfflineActivator` does no networking.
+A bundle holds an ordinary encrypted `.lic` and `.machine`, checked by
+`VerifyLicenseAndMachine` as in "Offline verification" above.
+
+```go
+keys, _ := tamga.NewSigningKeySetFromPublicKeys(compiledInPublicKey) // never fetched at runtime
+// NewSigningKeySetFromPublicKeys marks EVERY key it is given active, so every one of
+// them may sign an import. To keep a retired key that may still vouch for an
+// already installed bundle but never for a new one, build the set with
+// tamga.NewSigningKeySet and a SigningKey whose Attributes.Status is "retired".
+fp, _ := tamga.NewDetector("my-app").Detect()
+
+activator, err := tamga.NewOfflineActivator(tamga.OfflineConfig{
+	AccountID:   accountID,
+	ProductID:   productID,
+	LicenseKey:  licenseKey,
+	Fingerprint: fp,
+	TrustedKeys: keys,
+	PageBaseURL: "https://console.example.com", // optional: adds the page URL to a request
+})
+
+// 1. On the device: build a request. Show req.URL (a QR code is up to your UI),
+//    or save req.FileBytes as req.FileName (a .req file). Look at Status() first
+//    and do not make a new request on every start: while one is pending,
+//    CreateRequest returns that same request, and PendingRequest() shows it again.
+req, err := activator.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Hostname: host})
+
+// 2. The customer opens the page, pastes the request, downloads the bundle.
+
+// 3. On the device: import it.
+verified, err := activator.ImportBundle(bundleText)
+
+// 4. At every start (and before gated features):
+verified, err = activator.VerifyInstalled()
+if errors.Is(err, tamga.ErrStateTampered) {
+	// The sealed record is damaged, was altered, or the licence key is wrong
+	// (those look the same). The only way back is a new activation request;
+	// the server reuses this machine's seat. See "State" below for what it costs.
+	req, err = activator.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Hostname: host})
+}
+```
+
+`CreateRequest(tamga.OfflineRenew, ...)` asks for a new bundle before the installed one ends.
+While a bundle is installed, `CreateRequest(tamga.OfflineActivate, ...)` and an imported activate
+bundle are refused with `ErrOfflineAlreadyInstalled` (renew or deactivate first), so a seat is never
+silently stranded. `DiscardPending()` drops a waiting request so the next `CreateRequest` makes a new one; a request
+also stops being answerable 30 days after it was created, and a bundle issued more than 5 minutes
+before its request is refused as not an answer to it.
+A request made while the clock ran more than 5 minutes ahead is treated as expired, so a wrong
+clock cannot leave a request nobody can answer. `CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the
+receipt that frees the seat once the customer submits it. Receipts are kept apart from the pending
+request, **one per deactivated bundle** (deactivate, activate again, deactivate again leaves two,
+because replacing an undelivered receipt would strand its seat). `PendingReceipts()` lists them
+after a restart (oldest first, each with the `JTI` of its bundle), a new activation does not touch
+them, and only `ClearDeactivationReceipt(jti)` forgets one (call it once the page confirmed that
+seat is free). A receipt older than 7 days is re-minted when you list or re-show it (fresh nonce and
+time, same `JTI`; `OfflineReceipt.Created` says when), because the server refuses a request older
+than 30 days. With nothing installed, `CreateDeactivationReceipt()` shows the latest receipt again;
+at most 16 may wait, and a 17th deactivation fails with `ErrOfflineReceiptLimit` and leaves the
+installed bundle alone. `Status()` says whether nothing, a request, a bundle or a deactivation is
+outstanding, and whether a receipt is still owed (`ReceiptOutstanding`).
+
+The licence key never appears when an `OfflineConfig` or `*OfflineActivator` is printed, marshalled
+or logged (`fmt`, `encoding/json`, `log/slog` all show `[REDACTED]`). Read it from the environment or
+a secret store, not from a command-line argument.
+
+**Trusted time.** The activator keeps a high-water mark of the highest time it has seen, sealed in
+its state: it rises to the system time on every successful `VerifyInstalled` (written at most once
+a minute). `TrustedNow()` is the later of the system clock and that mark, and it is the clock for
+every expiry check, so setting the clock back no longer extends an offline licence. A clock more
+than 5 minutes behind the mark (`OfflineConfig.RollbackTolerance`, 1 minute to 1 hour) makes
+`VerifyInstalled` fail with `ErrClockRollback`; forward jumps are allowed. **Importing a renewal is
+the way out of a stuck `ErrClockRollback`:** an import does not consult the mark, uses
+`max(system time, bundle iat)`, and sets the mark to that, even if it lowers it. A bundle issued
+more than 60 seconds ahead of the *system* clock is still refused (`ErrFileNotYetValid`): the
+device clock is behind, so fix the clock and import again. Pass your own
+`Clock` in `OfflineConfig` for tests.
+
+**State.** One sealed record per (account, product): AES-256-GCM under a key derived from the licence
+key, the account, the product and the fingerprint. It cannot be read, edited, or moved to another
+machine. A damaged record is `ErrStateTampered`, a missing one `ErrStateMissing`; the recovery is a
+new `CreateRequest(tamga.OfflineActivate, ...)` (the only call that starts over a damaged record,
+and it is the same as deleting the file: the time mark, the revoked-bundle list and every owed
+receipt are lost, so a lost receipt's seat has to be freed by the vendor in the console), and the
+server reuses the machine's seat. **A wrong licence key looks exactly like damage**: the record
+cannot be opened, which is `ErrStateTampered`, so a mis-set key followed by a new activation request
+silently drops the receipts and the revoked-bundle list. Check the key before you recover. The default `FileStateBackend` writes atomically (file 0600, directory
+0700, created on the first write) in the platform's data directory (`DefaultOfflineStateDir`; on iOS
+and Android pass a directory). The directory is made absolute when the backend is built. A symlink at the state path is damage that
+a new activation request replaces; a directory, pipe, socket or device there is never deleted: remove
+it yourself. It refuses a symlink, a directory, a named pipe or any other non-regular file, and an oversize (over
+2 MiB) one, judged on the opened handle; a file replaced by another process's write is not damage. To keep it somewhere else, for
+example the system keychain, implement the two-method `StateBackend` interface (`Load`, `Store`)
+and set `OfflineConfig.State`. Calls inside one process are serialised. Every write is a
+read-modify-write under an exclusive lock when the backend implements the optional `StateLocker`
+(`FileStateBackend` locks a `.offline-state.lock` file next to the record with flock or `LockFileEx`;
+`MemoryStateBackend` uses a mutex), so two processes or activators sharing one store never overwrite
+each other's update; `VerifyInstalled` only raises the stored time mark, on a freshly loaded record, and
+reports the bundle it verified only if that record still holds it (a renewal that lands meanwhile is
+verified instead; a deactivation is `ErrOfflineBundleRevoked`). The lock file is created `0600`, never
+followed through a symlink, and must be a regular file; waiting for it gives up after ten seconds, and a
+file system that cannot lock (some network shares) is an error, not a silent no-op. Calls that change
+nothing (`PendingReceipts` with nothing stale, `DiscardPending` with nothing pending, a
+`ClearDeactivationReceipt` that matches nothing) never create the directory or the lock file, so they work
+on a read-only store; and if the store cannot be locked at all (read-only directory, lock timeout, no
+lock support) `PendingReceipts` and a repeated `CreateDeactivationReceipt` still return the receipts,
+re-minted in memory with nothing persisted. On platforms without file locks (solaris, aix, wasm, plan9) the file backend keeps
+the one-activator-at-a-time rule. `StateLocker` is not reentrant and `Load`/`Store` run under it; a
+backend that wraps another must forward `LockState`, and a custom `Store` must be atomic. A custom backend
+without `StateLocker` is only as safe as one activator at a time.
+
+**Cost.** `VerifyInstalled` repeats every signature check and decryption on each call, a few
+milliseconds, depending on the hardware (three ML-DSA-87 verifications and two AES-GCM decryptions;
+see `BenchmarkOffline_VerifyInstalled`). Call it at start-up and before a gated feature, not per
+request. If you keep the result in your application until `Bundle.ExpiresAt`, drop it when you
+deactivate, and remember that the clock-rollback check only runs inside `VerifyInstalled`: a cached
+result is not re-checked against a clock that was moved back.
+
+**Order of checks on import.** The bundle's signature (ML-DSA-87, context `tamga/offline-bundle/v1`)
+is verified against your compiled-in keys before anything inside is decoded; only a key the set
+marks `active` may sign an import (a retired key still verifies a bundle that is already
+installed). A malformed file, a forgery, a wrong context and an unknown key are all the same
+`ErrOfflineBundleInvalid` with one fixed message, as is a text over 1 MiB (checked before any
+decoding, trailing whitespace included). Once the signature holds, members a newer server adds are
+ignored, but a bundle that is not what the spec says is `ErrOfflineBundleInvalid` too: another
+`data.type`, a `data.id` that is not `meta.jti`, a nonce that is not canonical base64url of 32
+bytes, a digest that is not 64 lower-case hex characters, a negative `iat`, an `exp` not after `iat`,
+or an `exp` or id that disagrees with the files inside. Then the account, product and fingerprint
+(`ErrFingerprintMismatch`), replay (`ErrOfflineBundleRevoked`), the pending request (nonce and
+digest, constant time: `ErrOfflineNoPendingRequest`, `ErrOfflineNonceMismatch`), renewals only
+newer than the installed bundle (`ErrOfflineBundleOutdated`), the time, and last the file pair
+with encryption required.
+
+**What this does not protect against.** Say it to your customers in plain words:
+
+- **The sealed state stops third parties and casual edits, not the licence holder.** The holder has
+  the licence key and the fingerprint, so can forge a state record (for example to move the time
+  mark back) and keep an offline licence running until the bundle's `exp`. The real bounds are the
+  server's `offline_ttl` and the transfer limit; a keychain- or TPM-backed `StateBackend` raises the
+  bar. A vendor that needs a hard bound must set an `offline_ttl`.
+
+- Someone who restores an older copy of the state file (a backup, a disk image) also restores its
+  older time mark. A keychain-backed `StateBackend` that a user cannot copy narrows this.
+- A machine cloned with its state and a weak fingerprint (`OS_INSTALL`) runs on both copies until
+  the bundle's `offline_ttl` ends. Use a bounded TTL and a policy `fingerprint_min_strength`.
+- A deactivation receipt cannot prove the device deleted its copy of the bundle; the seat is
+  free only after the receipt is submitted, and the bundle's expiry bounds the rest.
+- A forgotten receipt keeps a seat; the vendor can reclaim it.
+- The request in the page URL fragment is never sent to a server, but anyone who sees the screen or
+  the `.req` file sees the machine name and fingerprint.
+
+For tests, `Key.BuildOfflineBundle` in `tamgatest` answers a request the way the server does.
+A complete program is in [`examples/offline_activation`](examples/offline_activation/main.go).
+
 ## Testing your integration
 
 Every Tamga signature is ML-DSA-87 with a context string per format, so a test cannot sign its own
@@ -880,6 +1039,7 @@ entry point signs any bytes you give it, for malformed-file tests):
 | Machine file | `MachineFile`, `EncryptedMachineFile`, `SignMachineFile`, `SignEncryptedMachineFile`, payload via `MachineSpec.Payload` |
 | Offline proof | `OfflineProof`, `SignOfflineProof`, `ProofSpec.Expectation` for the verifier |
 | Signed validation response | `SignedValidationResponse`, `SignedValidationResponseFor` (for an `httptest` handler), `ValidationReplyBody`, `NonceFromAcceptSignature` |
+| Offline bundle | `BuildOfflineBundle` (answers a tor1 request), `OfflineBundleSpec`, `SignOfflineBundle`, `WrapOfflineBundle` |
 | Key set | `KeySet(current, retired...)`, `Key.SigningKey` |
 
 Specs default to one consistent licence, machine and account (`tamgatest.Default*`), so a licence
