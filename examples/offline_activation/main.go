@@ -2,42 +2,54 @@
 // one machine: build a request, carry it to the offline activation page, import
 // the bundle that comes back, verify it at every start, and hand the seat back.
 //
-//	go run ./examples/offline_activation request    -account A -product P -key K -pubkey B64 -page https://console.example.com
-//	go run ./examples/offline_activation import     -account A -product P -key K -pubkey B64 -bundle activation.tamga
-//	go run ./examples/offline_activation renew      -account A -product P -key K -pubkey B64 -page https://console.example.com
-//	go run ./examples/offline_activation verify     -account A -product P -key K -pubkey B64
-//	go run ./examples/offline_activation deactivate -account A -product P -key K -pubkey B64
+//	export TAMGA_LICENSE_KEY=...   # or pipe the key on stdin with -key-stdin
+//	go run ./examples/offline_activation request    -account A -product P -pubkey B64 -page https://console.example.com
+//	go run ./examples/offline_activation pending    -account A -product P -pubkey B64
+//	go run ./examples/offline_activation import     -account A -product P -pubkey B64 -bundle activation.tamga
+//	go run ./examples/offline_activation renew      -account A -product P -pubkey B64 -page https://console.example.com
+//	go run ./examples/offline_activation verify     -account A -product P -pubkey B64
+//	go run ./examples/offline_activation deactivate -account A -product P -pubkey B64
+//	go run ./examples/offline_activation receipt    -account A -product P -pubkey B64
+//	go run ./examples/offline_activation clear-receipt -account A -product P -pubkey B64
 //
-// -pubkey is the account's base64 SPKI DER ML-DSA-87 public key, compiled into
-// a real application (never fetched at runtime). -dir overrides where the
-// sealed state is kept. The fingerprint is this machine's hardware
-// fingerprint; use a CustomFingerprint if your product names its own.
+// The licence key is read from the TAMGA_LICENSE_KEY environment variable, or
+// from standard input with -key-stdin; it is never a command-line flag, because
+// arguments are visible to every user of the machine. request and deactivate
+// are idempotent while their request or receipt is outstanding, so running
+// them again after a restart shows the same one; pending and receipt show it
+// without creating anything. -pubkey is the account's base64 SPKI DER ML-DSA-87
+// public key, compiled into a real application (never fetched at runtime).
+// -dir overrides where the sealed state is kept. The fingerprint is this
+// machine's hardware fingerprint; use a CustomFingerprint if your product names
+// its own.
 //
 // A real application can render the request URL as a QR code on the device's
 // screen; this example only prints it.
 package main
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tamga-sh/tamga-go"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: offline_activation request|renew|import|verify|deactivate [flags]")
+		log.Fatal("usage: offline_activation request|pending|renew|import|verify|deactivate|receipt|clear-receipt [flags]")
 	}
 	command := os.Args[1]
 	fs := flag.NewFlagSet(command, flag.ExitOnError)
 	var (
 		accountID = fs.String("account", "", "Tamga account ID (required)")
 		productID = fs.String("product", "", "product ID (required)")
-		key       = fs.String("key", "", "license key (required)")
+		keyStdin  = fs.Bool("key-stdin", false, "read the license key from standard input instead of TAMGA_LICENSE_KEY")
 		pubKey    = fs.String("pubkey", "", "base64 SPKI DER ML-DSA-87 public key of the account (required)")
 		pageURL   = fs.String("page", "", "console origin, to print the offline activation page URL")
 		dir       = fs.String("dir", "", "directory for the sealed state (default: the platform's data directory)")
@@ -47,8 +59,12 @@ func main() {
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		log.Fatal(err)
 	}
-	if *accountID == "" || *productID == "" || *key == "" || *pubKey == "" {
-		log.Fatal("-account, -product, -key and -pubkey are required")
+	if *accountID == "" || *productID == "" || *pubKey == "" {
+		log.Fatal("-account, -product and -pubkey are required")
+	}
+	key, err := licenseKey(*keyStdin)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	keys, err := tamga.NewSigningKeySetFromPublicKeys(*pubKey)
@@ -60,7 +76,7 @@ func main() {
 		log.Fatalf("fingerprint: %v", err)
 	}
 	cfg := tamga.OfflineConfig{
-		AccountID: *accountID, ProductID: *productID, LicenseKey: *key,
+		AccountID: *accountID, ProductID: *productID, LicenseKey: key,
 		Fingerprint: fp, TrustedKeys: keys, PageBaseURL: *pageURL,
 	}
 	if *dir != "" {
@@ -77,6 +93,13 @@ func main() {
 	case "request":
 		host, _ := os.Hostname()
 		req, err := activator.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Hostname: host})
+		report(err)
+		emit(req)
+	case "pending":
+		req, err := activator.PendingRequest()
+		if errors.Is(err, tamga.ErrOfflineNoPendingRequest) {
+			log.Fatal("no request is waiting: run `request` or `renew`")
+		}
 		report(err)
 		emit(req)
 	case "renew":
@@ -103,9 +126,35 @@ func main() {
 		report(err)
 		fmt.Println("this machine is deactivated locally; take the receipt to the activation page to free the seat")
 		emit(req)
+	case "receipt":
+		req, err := activator.PendingReceipt()
+		report(err)
+		emit(req)
+	case "clear-receipt":
+		// Only after the activation page confirmed the seat is free.
+		report(activator.ClearDeactivationReceipt())
+		fmt.Println("receipt cleared")
 	default:
-		log.Fatal("unknown command: use request, renew, import, verify or deactivate")
+		log.Fatal("unknown command: use request, pending, renew, import, verify, deactivate, receipt or clear-receipt")
 	}
+}
+
+// licenseKey takes the key from standard input or the environment, never argv.
+func licenseKey(fromStdin bool) (string, error) {
+	if fromStdin {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && line == "" {
+			return "", fmt.Errorf("reading the license key from stdin: %w", err)
+		}
+		if line = strings.TrimSpace(line); line != "" {
+			return line, nil
+		}
+		return "", errors.New("the license key on stdin is empty")
+	}
+	if key := os.Getenv("TAMGA_LICENSE_KEY"); key != "" {
+		return key, nil
+	}
+	return "", errors.New("set TAMGA_LICENSE_KEY or pass -key-stdin")
 }
 
 // readFile reads one file through a root opened on its directory.

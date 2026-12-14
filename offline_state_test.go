@@ -3,6 +3,7 @@ package tamga
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -434,6 +435,14 @@ func TestRetryRename(t *testing.T) {
 		}
 		if tc.wantErr && tc.goos == "windows" && tc.wantCalls == 5 && sleeps != 4 {
 			t.Errorf("%s: slept %d times", tc.name, sleeps)
+		}
+	}
+}
+
+func TestOfflineStateSealer_NeverPrintsItsKeyMaterial(t *testing.T) {
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if got := fmt.Sprintf(verb, testSealer()); strings.Contains(got, "LK") || strings.Contains(got, "fp") {
+			t.Errorf("%s prints key material: %s", verb, got)
 		}
 	}
 }
