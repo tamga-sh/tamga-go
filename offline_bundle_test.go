@@ -192,3 +192,22 @@ func TestOffline_EnvelopeAndPayloadToleranceForNewMembers(t *testing.T) {
 		t.Fatalf("an envelope with an unknown member: %v", err)
 	}
 }
+
+// meta.exp and the machine file agree here, so only the shape rule
+// "exp is after iat" can refuse the bundle (the A8 agreement check cannot).
+func TestOffline_AnExpiryNotAfterTheIssueTimeIsAShapeError(t *testing.T) {
+	for name, exp := range map[string]int64{"equal": t0, "before": t0 - 10} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			req := h.request(tamga.OfflineActivate)
+			b := h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+				s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0, 0), ExpiresAt: time.Unix(exp, 0)}
+			})
+			_, err := h.act.ImportBundle(b)
+			wantErr(t, err, tamga.ErrOfflineBundleInvalid)
+			if !strings.Contains(err.Error(), "does not expire after") {
+				t.Fatalf("a different rule fired: %v", err)
+			}
+		})
+	}
+}
