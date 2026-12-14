@@ -85,7 +85,7 @@ func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*Veri
 
 // openBundle runs steps 1 to 3 on a bundle text; liveOnly is true for an import.
 func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundlePayload, error) {
-	env, err := parseOfflineEnvelope(trimBundle(text))
+	env, err := parseOfflineEnvelope(text)
 	if err != nil {
 		return nil, err
 	}

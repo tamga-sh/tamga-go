@@ -2,6 +2,7 @@ package tamga
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -143,8 +144,37 @@ func (p *offlineBundlePayload) checkShape() error {
 	case a.LicenseID == "" || a.MachineID == "" || a.RequestNonce == "" || a.RequestDigest == "" ||
 		a.LicenseFile == "" || a.MachineFile == "":
 		return bundleInvalid("the bundle lacks a required attribute")
+	case !isCanonicalNonce(a.RequestNonce):
+		return bundleInvalid("the bundle echoes a request nonce that is not canonical base64url")
+	case !isLowerHexDigest(a.RequestDigest):
+		return bundleInvalid("the bundle echoes a request digest that is not lower-case hex SHA-256")
+	case p.Meta.IAT < 0:
+		return bundleInvalid("the bundle was issued before the epoch")
+	case p.Meta.EXP != nil && *p.Meta.EXP <= p.Meta.IAT:
+		return bundleInvalid("the bundle does not expire after it was issued")
 	}
 	return nil
+}
+
+// isCanonicalNonce reports whether s is base64url without padding of exactly
+// offlineNonceBytes bytes, with no stray trailing bits: the form the request
+// carries and the bundle echoes verbatim.
+func isCanonicalNonce(s string) bool {
+	raw, err := base64.RawURLEncoding.DecodeString(s)
+	return err == nil && len(raw) == offlineNonceBytes && base64.RawURLEncoding.EncodeToString(raw) == s
+}
+
+// isLowerHexDigest reports whether s is 64 lower-case hex characters.
+func isLowerHexDigest(s string) bool {
+	if len(s) != 2*sha256.Size {
+		return false
+	}
+	for i := range len(s) {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func trimBundle(text string) string { return strings.TrimSpace(text) }
