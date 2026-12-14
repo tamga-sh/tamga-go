@@ -597,3 +597,23 @@ func TestOffline_AFutureDatedPendingRequestIsNotLive(t *testing.T) {
 		t.Fatalf("the replacement request cannot be answered: %v", err)
 	}
 }
+
+// A25: with no state record (or nothing pending) an import answers
+// OFFLINE_NO_PENDING_REQUEST whatever the bundle's kind; a renew request with
+// nothing installed and a verify with no record answer STATE_MISSING.
+func TestOffline_NothingInstalledAndNoStateAnswersAreFixed(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	for _, kind := range []string{"activate", "renew"} {
+		fresh := h.other(func(c *tamga.OfflineConfig) { c.State = &tamga.MemoryStateBackend{} })
+		_, err := fresh.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) { s.Kind = kind }))
+		if !errors.Is(err, tamga.ErrOfflineNoPendingRequest) || errors.Is(err, tamga.ErrStateMissing) {
+			t.Fatalf("%s import with no record = %v, want OFFLINE_NO_PENDING_REQUEST", kind, err)
+		}
+	}
+	empty := h.other(func(c *tamga.OfflineConfig) { c.State = &tamga.MemoryStateBackend{} })
+	_, err := empty.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
+	wantErr(t, err, tamga.ErrStateMissing)
+	_, err = empty.VerifyInstalled()
+	wantErr(t, err, tamga.ErrStateMissing)
+}
