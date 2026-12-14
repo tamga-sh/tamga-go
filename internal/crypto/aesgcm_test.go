@@ -81,6 +81,9 @@ func TestAESGCM_RejectsWrongNonceLength(t *testing.T) {
 func TestAESGCMWithAAD_RoundTripAndBinding(t *testing.T) {
 	var key [32]byte
 	nonce := make([]byte, 12)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatalf("rand.Read() error = %v", err)
+	}
 	sealed, err := SealAESGCMWithAAD(key, nonce, []byte("hello"), []byte("aad"))
 	if err != nil {
 		t.Fatal(err)
