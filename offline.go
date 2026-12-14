@@ -242,10 +242,14 @@ type OfflineStatus struct {
 	// ExpiresAt is the installed bundle's expiry in Unix seconds, 0 when it has
 	// none or nothing is installed.
 	ExpiresAt int64
+	// ReceiptOutstanding reports a deactivation receipt that has not been
+	// cleared yet (PendingReceipt shows it again).
+	ReceiptOutstanding bool
 }
 
 // Status reports the offline state without verifying anything. A damaged
-// record is ErrStateTampered.
+// record is ErrStateTampered. Call it at start-up instead of creating a new
+// request: a request already waiting is shown again by PendingRequest.
 func (a *OfflineActivator) Status() (OfflineStatus, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -253,23 +257,90 @@ func (a *OfflineActivator) Status() (OfflineStatus, error) {
 	if err != nil {
 		return OfflineStatus{}, err
 	}
-	var out OfflineStatus
+	out := OfflineStatus{ReceiptOutstanding: st.Receipt != nil}
 	if st.Pending != nil {
 		out.PendingKind = st.Pending.Kind
 	}
 	switch {
-	case out.PendingKind == OfflineDeactivate:
-		out.State = OfflineTombstoned
 	case st.Installed != nil:
 		out.State, out.ExpiresAt = OfflineInstalled, st.Installed.EXP
 	case st.Pending != nil:
 		out.State = OfflinePending
-	case len(st.Tombstones) > 0:
+	case st.Receipt != nil || len(st.Tombstones) > 0:
 		out.State = OfflineTombstoned
 	default:
 		out.State = OfflineNone
 	}
 	return out, nil
+}
+
+// PendingRequest returns the activation or renewal request that is waiting for
+// its bundle, exactly as it was created (same text, same nonce), so a restart
+// between creating the request and importing the answer loses nothing. It is
+// ErrOfflineNoPendingRequest when none is waiting.
+func (a *OfflineActivator) PendingRequest() (*OfflineRequest, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	if st.Pending == nil {
+		return nil, ErrOfflineNoPendingRequest
+	}
+	return a.showAgain(st.Pending.Kind, st.Pending.Text)
+}
+
+// DiscardPending drops the waiting activation or renewal request, so that the
+// next CreateRequest makes a new one. It does nothing when none is waiting.
+func (a *OfflineActivator) DiscardPending() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return err
+	}
+	if st.Pending == nil {
+		return nil
+	}
+	st.Pending = nil
+	return a.save(st, false)
+}
+
+// PendingReceipt returns the outstanding deactivation receipt again, exactly as
+// created. It is ErrStateMissing when none is outstanding.
+func (a *OfflineActivator) PendingReceipt() (*OfflineRequest, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	if st.Receipt == nil {
+		return nil, fmt.Errorf("%w: no deactivation receipt is outstanding", ErrStateMissing)
+	}
+	return a.showAgain(OfflineDeactivate, st.Receipt.Text)
+}
+
+// ClearDeactivationReceipt forgets the outstanding receipt. Call it once the
+// receipt has reached the server (the page confirmed the seat is free). It does
+// nothing when none is outstanding.
+func (a *OfflineActivator) ClearDeactivationReceipt() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return err
+	}
+	if st.Receipt == nil {
+		return nil
+	}
+	st.Receipt = nil
+	return a.save(st, false)
+}
+
+func (a *OfflineActivator) showAgain(kind OfflineRequestKind, text string) (*OfflineRequest, error) {
+	return requestFromText(kind, text, a.value, a.cfg.AccountID, a.cfg.PageBaseURL)
 }
 
 func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID string, info OfflineMachineInfo) (offlineRequestFields, error) {
@@ -286,13 +357,21 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 }
 
 // CreateRequest builds an activation or renewal request and records it as the
-// pending one, replacing any earlier pending request. A renewal needs an
-// installed bundle (ErrStateMissing otherwise). Deactivation has its own call,
-// CreateDeactivationReceipt.
+// pending one. It is idempotent: while a request of the same kind is already
+// pending, that same request is returned (info is not consulted again), so a
+// caller that restarts does not strand the bundle the customer is about to
+// bring back. A pending request of the other kind is replaced; DiscardPending
+// drops one explicitly. A renewal needs an installed bundle (ErrStateMissing
+// otherwise). Deactivation has its own call, CreateDeactivationReceipt.
 //
-// Activation can start from a missing or damaged state record: that is the
-// recovery path, and the server adopts the same machine instead of using a
-// second seat.
+// An outstanding deactivation receipt is never touched, so a device can
+// activate again while its old seat is still being released.
+//
+// Activation can start from a damaged state record (ErrStateTampered): that is
+// the recovery path. It starts from an empty record, which also forgets the
+// time mark and the revoked-bundle list (a rollback-mark reset the server's own
+// offline_ttl and seat limits bound), and the server adopts the same machine
+// instead of using a second seat. Nothing else resets a damaged record by itself.
 func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMachineInfo) (*OfflineRequest, error) {
 	if kind != OfflineActivate && kind != OfflineRenew {
 		return nil, offlineConfigErr("CreateRequest builds activate and renew requests; use CreateDeactivationReceipt for deactivate")
@@ -305,6 +384,9 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 			return nil, err
 		}
 		st = offlineState{V: offlineStateVersion}
+	}
+	if st.Pending != nil && st.Pending.Kind == kind {
+		return a.showAgain(kind, st.Pending.Text)
 	}
 	licenseID, machineID := a.cfg.LicenseID, ""
 	if kind == OfflineRenew {
@@ -321,7 +403,10 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 	if err != nil {
 		return nil, err
 	}
-	st.Pending = &offlinePending{Kind: kind, Nonce: f.nonce, Digest: digest, Created: f.iat}
+	st.Pending = &offlinePending{
+		Kind: kind, Nonce: f.nonce, Digest: digest, Text: req.Text,
+		LicenseID: licenseID, MachineID: machineID, Created: f.iat,
+	}
 	if err := a.save(st, false); err != nil {
 		return nil, err
 	}
@@ -329,19 +414,26 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 }
 
 // CreateDeactivationReceipt hands this machine's seat back. It first records
-// the deactivation locally (the installed bundle is revoked and the licence
-// stops verifying) and only then returns the request, so a crash in between
-// leaves the licence disabled, never the seat held. The customer carries the
-// request to the offline activation page, which releases the seat.
+// the deactivation locally (the installed bundle's id joins the revoked list,
+// the bundle is removed and the licence stops verifying) and only then returns
+// the receipt, so a crash in between leaves the licence disabled, never the seat
+// held. The customer carries the receipt to the offline activation page, which
+// releases the seat.
 //
-// There is nothing to receipt once the bundle is gone: a second call is
-// ErrStateMissing.
+// It is idempotent: while a receipt is outstanding, the same receipt is
+// returned again (PendingReceipt does the same without the call). It stays
+// until ClearDeactivationReceipt. With no receipt and no installed bundle there
+// is nothing to receipt: ErrStateMissing. A renewal still pending is dropped,
+// since nothing is left to renew.
 func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, _, err := a.load()
 	if err != nil {
 		return nil, err
+	}
+	if st.Receipt != nil {
+		return a.showAgain(OfflineDeactivate, st.Receipt.Text)
 	}
 	if st.Installed == nil {
 		return nil, fmt.Errorf("%w: there is no installed bundle to deactivate", ErrStateMissing)
@@ -355,8 +447,14 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 		return nil, err
 	}
 	st = st.withTombstone(st.Installed.JTI)
+	st.Receipt = &offlineReceipt{
+		Nonce: f.nonce, Digest: digest, Text: req.Text,
+		LicenseID: st.Installed.LicenseID, MachineID: st.Installed.MachineID, Created: f.iat,
+	}
 	st.Installed = nil
-	st.Pending = &offlinePending{Kind: OfflineDeactivate, Nonce: f.nonce, Digest: digest, Created: f.iat}
+	if st.Pending != nil && st.Pending.Kind == OfflineRenew {
+		st.Pending = nil
+	}
 	if err := a.save(st, false); err != nil {
 		return nil, err
 	}

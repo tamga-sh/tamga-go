@@ -294,22 +294,32 @@ func finishOfflineRequest(f offlineRequestFields, pageBaseURL string) (*OfflineR
 	if len(text) > maxOfflineRequestBytes {
 		return nil, "", fmt.Errorf("%w: %d bytes", ErrOfflineRequestTooLarge, len(text))
 	}
-	fpSum := sha256.Sum256([]byte(f.fingerprint))
+	req, err := requestFromText(f.kind, text, f.fingerprint, f.accountID, pageBaseURL)
+	if err != nil {
+		return nil, "", err
+	}
+	sum := sha256.Sum256([]byte(text))
+	return req, hex.EncodeToString(sum[:]), nil
+}
+
+// requestFromText rebuilds the OfflineRequest of a stored request text, so a
+// request created before a restart can be shown again byte for byte.
+func requestFromText(kind OfflineRequestKind, text, fingerprint, accountID, pageBaseURL string) (*OfflineRequest, error) {
+	fpSum := sha256.Sum256([]byte(fingerprint))
 	req := &OfflineRequest{
-		Kind:      f.kind,
+		Kind:      kind,
 		Text:      text,
-		FileName:  "tamga-" + string(f.kind) + "-" + hex.EncodeToString(fpSum[:4]) + ".req",
+		FileName:  "tamga-" + string(kind) + "-" + hex.EncodeToString(fpSum[:4]) + ".req",
 		FileBytes: []byte(text + "\n"),
 	}
 	if pageBaseURL != "" {
 		base, err := normalizePageBaseURL(pageBaseURL)
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		req.URL = base + "/" + f.accountID + "/activate#r=" + text
+		req.URL = base + "/" + accountID + "/activate#r=" + text
 	}
-	sum := sha256.Sum256([]byte(text))
-	return req, hex.EncodeToString(sum[:]), nil
+	return req, nil
 }
 
 // normalizePageBaseURL checks the page base URL and drops a trailing slash.

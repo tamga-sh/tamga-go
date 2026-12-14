@@ -85,8 +85,9 @@ func TestOfflineState_BoundToKeyAccountProductFingerprint(t *testing.T) {
 func TestOfflineState_RejectsAuthenticButMalformedRecords(t *testing.T) {
 	s := testSealer()
 	for name, st := range map[string]offlineState{
-		"wrong version": {V: 2},
-		"pending kind":  {V: offlineStateVersion, Pending: &offlinePending{Kind: "bogus"}},
+		"wrong version":        {V: 2},
+		"pending kind":         {V: offlineStateVersion, Pending: &offlinePending{Kind: "bogus"}},
+		"a deactivate pending": {V: offlineStateVersion, Pending: &offlinePending{Kind: OfflineDeactivate}},
 	} {
 		blob, err := s.seal(st)
 		if err != nil {

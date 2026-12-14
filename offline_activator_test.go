@@ -244,14 +244,55 @@ func TestOffline_CreateRequestRules(t *testing.T) {
 	}
 }
 
-func TestOffline_ANewRequestReplacesThePendingOne(t *testing.T) {
+func TestOffline_CreateRequestIsIdempotentWhileOneIsPending(t *testing.T) {
+	h := newHarness(t, func(c *tamga.OfflineConfig) { c.PageBaseURL = "https://c.example" })
+	first := h.request(tamga.OfflineActivate)
+	h.now.Store(t0 + 50)
+	again := h.request(tamga.OfflineActivate)
+	if again.Text != first.Text || again.URL != first.URL || string(again.FileBytes) != string(first.FileBytes) {
+		t.Fatal("a second CreateRequest while one is pending must return the same request")
+	}
+	// ... also across a restart (a new activator over the same state).
+	restarted := h.other()
+	shown, err := restarted.PendingRequest()
+	if err != nil || shown.Text != first.Text || shown.FileName != first.FileName || shown.URL != first.URL {
+		t.Fatalf("PendingRequest after restart = %+v, %v", shown, err)
+	}
+	if _, err = restarted.ImportBundle(h.bundle(first)); err != nil {
+		t.Fatalf("the original request must still be the one answered: %v", err)
+	}
+	_, err = restarted.PendingRequest()
+	wantErr(t, err, tamga.ErrOfflineNoPendingRequest)
+}
+
+func TestOffline_DiscardPendingMakesTheNextRequestNew(t *testing.T) {
 	h := newHarness(t)
 	first := h.request(tamga.OfflineActivate)
+	if err := h.act.DiscardPending(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.act.DiscardPending(); err != nil {
+		t.Fatalf("discarding nothing must succeed: %v", err)
+	}
 	second := h.request(tamga.OfflineActivate)
+	if second.Text == first.Text {
+		t.Fatal("a request created after DiscardPending must be new")
+	}
 	_, err := h.act.ImportBundle(h.bundle(first))
 	wantErr(t, err, tamga.ErrOfflineNonceMismatch)
-	if _, err := h.act.ImportBundle(h.bundle(second)); err != nil {
-		t.Fatal(err)
+}
+
+func TestOffline_ARequestOfTheOtherKindReplacesThePendingOne(t *testing.T) {
+	h := newHarness(t)
+	h.install(longLived)
+	renew := h.request(tamga.OfflineRenew)
+	pending, err := h.act.PendingRequest()
+	if err != nil || pending.Text != renew.Text || pending.Kind != tamga.OfflineRenew {
+		t.Fatalf("pending = %+v, %v", pending, err)
+	}
+	activate := h.request(tamga.OfflineActivate)
+	if activate.Text == renew.Text {
+		t.Fatal("an activation request must replace a pending renewal")
 	}
 }
 
@@ -462,18 +503,61 @@ func TestOffline_DeactivationReceipt(t *testing.T) {
 		payload["machine_id"] != installed.Bundle.MachineID || receipt.URL == "" {
 		t.Fatalf("receipt payload = %v", payload)
 	}
-	if st, _ := h.act.Status(); st.State != tamga.OfflineTombstoned || st.PendingKind != tamga.OfflineDeactivate {
+	if st, _ := h.act.Status(); st.State != tamga.OfflineTombstoned || !st.ReceiptOutstanding || st.PendingKind != "" {
 		t.Fatalf("status = %+v", st)
 	}
 	_, err = h.act.VerifyInstalled()
-	wantErr(t, err, tamga.ErrStateMissing)
-	_, err = h.act.CreateDeactivationReceipt()
 	wantErr(t, err, tamga.ErrStateMissing)
 	_, err = h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{})
 	wantErr(t, err, tamga.ErrStateMissing)
 }
 
-func TestOffline_AReceiptPendingRejectsAnyBundle(t *testing.T) {
+func TestOffline_TheReceiptIsIdempotentDurableAndClearedOnlyOnRequest(t *testing.T) {
+	h := newHarness(t)
+	h.install()
+	first, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 77)
+	second, err := h.act.CreateDeactivationReceipt()
+	if err != nil || second.Text != first.Text {
+		t.Fatalf("a second receipt call must return the same receipt: %v", err)
+	}
+	shown, err := h.other().PendingReceipt()
+	if err != nil || shown.Text != first.Text {
+		t.Fatalf("PendingReceipt after restart = %v, %v", shown, err)
+	}
+	// A new activation neither clears nor replaces the receipt.
+	req := h.request(tamga.OfflineActivate)
+	if _, err = h.act.ImportBundle(h.bundle(req)); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := h.act.Status(); !st.ReceiptOutstanding || st.State != tamga.OfflineInstalled {
+		t.Fatalf("status after re-activation = %+v", st)
+	}
+	if shown, err = h.act.PendingReceipt(); err != nil || shown.Text != first.Text {
+		t.Fatalf("the receipt must survive an activation: %v", err)
+	}
+	if err = h.act.ClearDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	if err = h.act.ClearDeactivationReceipt(); err != nil {
+		t.Fatalf("clearing nothing must succeed: %v", err)
+	}
+	_, err = h.act.PendingReceipt()
+	wantErr(t, err, tamga.ErrStateMissing)
+	if st, _ := h.act.Status(); st.ReceiptOutstanding {
+		t.Fatal("the receipt is still outstanding after Clear")
+	}
+	// With the receipt gone and the bundle installed, deactivating makes a new one.
+	again, err := h.act.CreateDeactivationReceipt()
+	if err != nil || again.Text == first.Text {
+		t.Fatalf("a receipt after Clear must be a new one: %v", err)
+	}
+}
+
+func TestOffline_ADeactivatedBundleIsRevokedNotNoPending(t *testing.T) {
 	h := newHarness(t)
 	req := h.request(tamga.OfflineActivate)
 	b := h.bundle(req)
@@ -484,6 +568,17 @@ func TestOffline_AReceiptPendingRejectsAnyBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.act.ImportBundle(b)
+	wantErr(t, err, tamga.ErrOfflineBundleRevoked)
+}
+
+func TestOffline_DeactivatingDropsAPendingRenewal(t *testing.T) {
+	h := newHarness(t)
+	h.install(longLived)
+	h.request(tamga.OfflineRenew)
+	if _, err := h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.act.PendingRequest()
 	wantErr(t, err, tamga.ErrOfflineNoPendingRequest)
 }
 
@@ -1123,5 +1218,29 @@ func TestOffline_EnvelopeAndPayloadToleranceForNewMembers(t *testing.T) {
 	b := "-----BEGIN TAMGA OFFLINE BUNDLE-----\n" + base64.StdEncoding.EncodeToString(raw) + "\n-----END TAMGA OFFLINE BUNDLE-----\n"
 	if _, err := h.act.ImportBundle(b); err != nil {
 		t.Fatalf("an envelope with an unknown member: %v", err)
+	}
+}
+
+func TestOffline_ActivationOverATamperedRecordStartsFromAnEmptyOne(t *testing.T) {
+	h := newHarness(t)
+	first := h.install()
+	if _, err := h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	h.now.Store(t0 + 100)
+	flip(t, h.backend, 20)
+	// No other operation resets a damaged record by itself.
+	if err := h.act.DiscardPending(); !errors.Is(err, tamga.ErrStateTampered) {
+		t.Fatalf("DiscardPending over a damaged record = %v", err)
+	}
+	req := h.request(tamga.OfflineActivate)
+	// The record is new: the revoked list is gone (documented as a mark reset),
+	// so the deactivated bundle is no longer refused as revoked.
+	_, err := h.act.ImportBundle(h.bundle(req, func(s *tamgatest.OfflineBundleSpec) { s.Claims.ID = first.Bundle.JTI }))
+	if errors.Is(err, tamga.ErrOfflineBundleRevoked) {
+		t.Fatal("the revoked list survived a reset record")
+	}
+	if st, _ := h.act.Status(); st.ReceiptOutstanding {
+		t.Fatal("the receipt survived a reset record")
 	}
 }

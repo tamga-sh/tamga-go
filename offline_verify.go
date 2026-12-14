@@ -137,16 +137,18 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 	if err != nil {
 		return nil, err
 	}
-	if st.Pending == nil || st.Pending.Kind == OfflineDeactivate {
+	// Revoked first: a deactivated bundle replayed later must say so, not
+	// "no request pending".
+	if st.hasTombstone(payload.Meta.JTI) {
+		return nil, ErrOfflineBundleRevoked
+	}
+	if st.Pending == nil {
 		return nil, ErrOfflineNoPendingRequest
 	}
 	if string(st.Pending.Kind) != at.Kind ||
 		!constantTimeEqual(st.Pending.Nonce, at.RequestNonce) ||
 		!constantTimeEqual(st.Pending.Digest, at.RequestDigest) {
 		return nil, ErrOfflineNonceMismatch
-	}
-	if st.hasTombstone(payload.Meta.JTI) {
-		return nil, ErrOfflineBundleRevoked
 	}
 	if at.Kind == string(OfflineRenew) {
 		inst := st.Installed
