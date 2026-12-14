@@ -8,18 +8,24 @@ import "errors"
 // (ErrProductMismatch, ErrFingerprintMismatch, *ExpiredError, ...) pass
 // through ImportBundle and VerifyInstalled unchanged.
 var (
-	// ErrOfflineBundleInvalid: the bundle is not a well-formed .tamga file, its
-	// alg is not exactly "base64+ml-dsa-87", or its signature does not verify
-	// under the compiled-in key set. A forgery, a wrong-context signature and
-	// an unknown signing key all give this one error on purpose: nothing about
-	// an unauthenticated bundle is allowed to refine the verdict.
+	// ErrOfflineBundleInvalid: the bundle is not a well-formed .tamga file (or is
+	// over 1 MiB), its alg is not exactly "base64+ml-dsa-87", or its signature
+	// does not verify under the compiled-in key set. A forgery, a wrong-context
+	// signature and an unknown signing key all give this one bare error on
+	// purpose: nothing about an unauthenticated bundle is allowed to refine the
+	// verdict. A validly signed bundle that breaks a shape rule (wrong type, id
+	// not the jti, non-canonical nonce, bad digest, impossible times, an exp or
+	// id that disagrees with its files) is this error too, with a reason.
 	ErrOfflineBundleInvalid = errors.New("tamga: OFFLINE_BUNDLE_INVALID: not a valid offline bundle")
 	// ErrOfflineNoPendingRequest: a bundle arrived but no activation or renewal
-	// request is waiting for one. It is also what a second import of an already
-	// imported bundle returns.
+	// request is waiting for one: none was made, the state has no record, or the
+	// pending one is older than 30 days or was created more than 5 minutes ahead
+	// of the clock. It is also what a second import of an already imported
+	// bundle returns.
 	ErrOfflineNoPendingRequest = errors.New("tamga: OFFLINE_NO_PENDING_REQUEST: no offline request is waiting for a bundle")
 	// ErrOfflineNonceMismatch: the bundle answers a different request than the
-	// pending one (nonce, request digest or kind differ).
+	// pending one (nonce, request digest or kind differ), or was issued more
+	// than 5 minutes before that request was created.
 	ErrOfflineNonceMismatch = errors.New("tamga: OFFLINE_NONCE_MISMATCH: the bundle does not answer the pending request")
 	// ErrOfflineBundleOutdated: a renewal that is not newer than the installed
 	// bundle, or one for a different licence or machine.

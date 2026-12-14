@@ -107,16 +107,21 @@ func (a *OfflineActivator) openBundle(text string, liveOnly bool) (*offlineBundl
 // The order is fixed and strict: the envelope signature is checked against
 // the compiled-in key set before anything inside it is decoded, and nothing
 // decrypted or parsed is returned or logged before that; then the bundle is
-// matched to the pending request (nonce and digest, constant time), screened
-// for replay and for being older than the installed one, checked against the
-// trusted time, and its licence and machine files go through
+// matched to the pending request (kind, nonce and digest, constant time; the
+// request must be at most 30 days old and not created more than 5 minutes
+// ahead of the clock, and the bundle's iat at least 5 minutes before its
+// creation), screened for replay and for being older than the installed one,
+// refused when it is an activation while a bundle is installed, checked against
+// the trusted time, and its licence and machine files go through
 // VerifyLicenseAndMachine with encryption required. Only then is the new state
 // stored, atomically, and the verified result returned.
 //
 // Errors: ErrOfflineBundleInvalid, ErrOfflineNoPendingRequest,
 // ErrOfflineNonceMismatch, ErrOfflineBundleRevoked, ErrOfflineBundleOutdated,
-// ErrClockRollback, ErrStateTampered, and whatever the pair verifier returns
-// (ErrProductMismatch, ErrFingerprintMismatch, *ExpiredError, ...).
+// ErrOfflineAlreadyInstalled, ErrFileNotYetValid (the bundle was issued more
+// than 60 seconds after the system clock), ErrClockRollback, ErrStateTampered,
+// and whatever the pair verifier returns (ErrProductMismatch,
+// ErrFingerprintMismatch, ErrLicenseMismatch, *ExpiredError, ...).
 //
 // Only a live (non-retired) key of TrustedKeys may have signed the bundle; a
 // bundle already installed is later accepted from any key of the set.
