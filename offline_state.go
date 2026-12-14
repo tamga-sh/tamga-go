@@ -23,6 +23,9 @@ const (
 	pendingRequestMaxAge = 30 * 24 * 3600
 	// pendingIATSkewSeconds is how far before its request a bundle's iat may lie.
 	pendingIATSkewSeconds = 300
+	// pendingFutureSkewSeconds is how far ahead of now a request's creation
+	// time may lie before the request is treated as expired.
+	pendingFutureSkewSeconds = 300
 )
 
 // offlineState is the plaintext of the sealed record. Its layout is private to
@@ -72,9 +75,12 @@ type offlineInstalled struct {
 }
 
 // livePending returns the pending request unless it has waited longer than the
-// server accepts one for.
+// server accepts one for, or was created more than pendingFutureSkewSeconds
+// after now (a request made while the clock ran ahead would otherwise never
+// expire and every real bundle would fail the iat floor against it).
 func (s offlineState) livePending(now int64) *offlinePending {
-	if s.Pending == nil || now-s.Pending.Created > pendingRequestMaxAge {
+	if s.Pending == nil || now-s.Pending.Created > pendingRequestMaxAge ||
+		s.Pending.Created-now > pendingFutureSkewSeconds {
 		return nil
 	}
 	return s.Pending

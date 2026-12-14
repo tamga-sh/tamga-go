@@ -559,3 +559,41 @@ func TestOffline_ABundleIssuedBeforeItsRequestIsNotItsAnswer(t *testing.T) {
 		t.Fatalf("exactly 300 s before the request: %v", err)
 	}
 }
+
+// A23: a request made while the clock ran ahead must not outlive that clock and
+// block every later import with a nonce mismatch.
+func TestOffline_AFutureDatedPendingRequestIsNotLive(t *testing.T) {
+	h := newHarness(t)
+	first := h.request(tamga.OfflineActivate)
+	setCreated := func(created int64) {
+		tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+			m["pending"].(map[string]any)["created"] = created
+		})
+	}
+
+	setCreated(t0 + 300) // exactly at the allowance: still live
+	if st, _ := h.act.Status(); st.State != tamga.OfflinePending {
+		t.Fatalf("a request 300 s ahead should be live: %+v", st)
+	}
+	again, err := h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{Name: "box", Platform: "linux", Cores: 4})
+	if err != nil || again.Text != first.Text {
+		t.Fatalf("the live request must be shown again: %v", err)
+	}
+
+	setCreated(t0 + 301) // past the allowance: dead
+	if st, _ := h.act.Status(); st.State != tamga.OfflineNone || st.PendingKind != "" {
+		t.Fatalf("status = %+v, want none", st)
+	}
+	if _, err := h.act.PendingRequest(); !errors.Is(err, tamga.ErrOfflineNoPendingRequest) {
+		t.Fatalf("PendingRequest = %v", err)
+	}
+	_, err = h.act.ImportBundle(h.bundle(first))
+	wantErr(t, err, tamga.ErrOfflineNoPendingRequest)
+	fresh := h.request(tamga.OfflineActivate)
+	if fresh.Text == first.Text {
+		t.Fatal("a dead request was shown again instead of replaced")
+	}
+	if _, err := h.act.ImportBundle(h.bundle(fresh)); err != nil {
+		t.Fatalf("the replacement request cannot be answered: %v", err)
+	}
+}
