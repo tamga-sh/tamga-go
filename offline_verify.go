@@ -237,7 +237,7 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 		return nil, err
 	}
 	if sys-st.HighWater >= highWaterPersistSeconds {
-		if err := a.raiseHighWater(sys); err != nil {
+		if err := a.raiseHighWater(sys, st.Installed.JTI); err != nil {
 			return nil, err
 		}
 	} else {
@@ -250,8 +250,11 @@ func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
 // record VerifyInstalled loaded before its (slow) verification: under the
 // store's lock it loads the record afresh and changes nothing but the mark, so
 // a deactivation or renewal another activator stored meanwhile survives. The
-// caller holds a.mu.
-func (a *OfflineActivator) raiseHighWater(sys int64) error {
+// fresh record is checked again for what the call is about to report: the
+// bundle that was verified must still be the installed one and must not have
+// been deactivated, or the call fails instead of reporting it valid. A record
+// that vanished is never created here. The caller holds a.mu.
+func (a *OfflineActivator) raiseHighWater(sys int64, jti string) error {
 	if locker, ok := a.state.(StateLocker); ok {
 		unlock, err := locker.LockState()
 		if err != nil {
@@ -259,10 +262,31 @@ func (a *OfflineActivator) raiseHighWater(sys int64) error {
 		}
 		defer unlock()
 	}
-	fresh, _, err := a.load()
+	fresh, found, err := a.load()
 	if err != nil {
 		return err
 	}
+	if fresh.hasTombstone(jti) {
+		return ErrOfflineBundleRevoked
+	}
+	if !found || fresh.Installed == nil {
+		return fmt.Errorf("%w: the installed bundle was removed while it was verified", ErrStateMissing)
+	}
+	if fresh.Installed.JTI != jti {
+		return fmt.Errorf("%w: the installed bundle was replaced while it was verified", ErrStateMissing)
+	}
+	// The stored mark is the truth: another activator's import may have lowered
+	// it on purpose, so this process's memo of an older, higher value is not
+	// written back (save would apply it).
 	fresh.HighWater = max(fresh.HighWater, sys)
-	return a.save(fresh, false)
+	fresh.Writes++
+	blob, err := a.sealer.seal(fresh)
+	if err != nil {
+		return err
+	}
+	if err := a.state.Store(blob); err != nil {
+		return fmt.Errorf("tamga: store offline state: %w", err)
+	}
+	a.memoHW = fresh.HighWater
+	return nil
 }
