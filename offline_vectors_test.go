@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +19,14 @@ import (
 // A request is good for 30 days and the vector bundles are issued at the end of
 // 2025, so each test runs its device clock shortly after the bundle's iat.
 const vectorIssuedAt int64 = 1_764_460_800 // the activation bundles' iat
+
+// postSignatureVectors are the rejected vectors that carry a valid signature
+// and fail a shape rule inside the signed payload, so their error may say what.
+var postSignatureVectors = map[string]bool{
+	"data_id_differs_from_jti": true, "wrong_data_type": true, "signed_enc_is_not_base64": true,
+	"signed_negative_iat": true, "signed_exp_not_after_iat": true,
+	"signed_nonce_not_canonical": true, "signed_digest_not_lower_hex": true,
+}
 
 type bundleVectorFile struct {
 	Key struct {
@@ -238,12 +245,10 @@ func checkRejectedBundleVector(t *testing.T, f bundleVectorFile, c bundleVectorC
 	if !errors.Is(err, tamga.ErrOfflineBundleInvalid) {
 		t.Fatalf("ImportBundle = %v, want ErrOfflineBundleInvalid", err)
 	}
-	// A9: a failure before or at the signature check is the one bare error.
-	if !strings.HasPrefix(c.Name, "signed_") && !strings.HasPrefix(c.Name, "data_id") &&
-		!strings.HasPrefix(c.Name, "wrong_data") && c.Name != "signed_by_a_key_not_in_the_set" {
-		if err.Error() != tamga.ErrOfflineBundleInvalid.Error() {
-			t.Fatalf("pre-signature failure leaks detail: %q", err)
-		}
+	// A9/A24: a failure at or before the signature check is the one bare
+	// error. Only these vectors are validly signed and fail a shape rule after.
+	if !postSignatureVectors[c.Name] && err.Error() != tamga.ErrOfflineBundleInvalid.Error() {
+		t.Fatalf("a failure at or before the signature check leaks detail: %q", err)
 	}
 	if st, serr := a.Status(); serr != nil || st.State != tamga.OfflinePending {
 		t.Fatalf("state after the refusal = %+v, %v", st, serr)
