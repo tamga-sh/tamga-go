@@ -882,11 +882,13 @@ before its request is refused as not an answer to it.
 A request made while the clock ran more than 5 minutes ahead is treated as expired, so a wrong
 clock cannot leave a request nobody can answer. `CreateDeactivationReceipt()` revokes the installed bundle locally **first**, then returns the
 receipt that frees the seat once the customer submits it. Receipts are kept apart from the pending
-request, **one per deactivated bundle** (deactivate, activate again, deactivate again leaves two,
+request, **one per deactivated bundle** (two deactivations of different machines leave two,
 because replacing an undelivered receipt would strand its seat). `PendingReceipts()` lists them
-after a restart (oldest first, each with the `JTI` of its bundle), a new activation does not touch
-them, and only `ClearDeactivationReceipt(jti)` forgets one (call it once the page confirmed that
-seat is free). A receipt older than 7 days is re-minted when you list or re-show it (fresh nonce and
+after a restart (oldest first, each with the `JTI` of its bundle). **Importing an activate or renew
+bundle for a machine removes every pending receipt of that machine**, in the same locked write as the
+import: a receipt says "this device has disabled itself", and the device just enabled itself again,
+so it must not be submittable (receipts of other machines stay). Otherwise only
+`ClearDeactivationReceipt(jti)` forgets one (call it once the page confirmed that seat is free). A receipt older than 7 days is re-minted when you list or re-show it (fresh nonce and
 time, same `JTI`; `OfflineReceipt.Created` says when), because the server refuses a request older
 than 30 days. With nothing installed, `CreateDeactivationReceipt()` shows the latest receipt again;
 at most 16 may wait, and a 17th deactivation fails with `ErrOfflineReceiptLimit` and leaves the

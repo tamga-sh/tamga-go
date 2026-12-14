@@ -3,6 +3,7 @@ package tamga
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // OfflineBundleInfo is the verified envelope data of a bundle.
@@ -194,6 +195,12 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 		EXP: verified.Bundle.ExpiresAt, LicenseID: at.LicenseID, MachineID: at.MachineID,
 	}
 	st.Pending = nil
+	// A receipt says "this device has disabled itself"; this bundle makes that
+	// false for its machine, so the receipt must not stay submittable. Same
+	// locked write as the import.
+	st.Receipts = slices.DeleteFunc(slices.Clone(st.Receipts), func(r offlineReceipt) bool {
+		return constantTimeEqual(r.MachineID, at.MachineID)
+	})
 	st.HighWater = now
 	if err := a.save(st, true); err != nil {
 		return nil, err

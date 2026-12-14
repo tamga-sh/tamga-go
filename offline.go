@@ -549,9 +549,12 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 // activation page, which releases the seat.
 //
 // Receipts are a list, one per deactivated bundle, because replacing an
-// undelivered receipt would strand its seat: deactivate, activate again and
-// deactivate again gives two receipts, both in PendingReceipts, each until its
-// ClearDeactivationReceipt. At most 16 wait at once; one more is
+// undelivered receipt would strand its seat: two deactivations of different
+// machines give two receipts, both in PendingReceipts, each until its
+// ClearDeactivationReceipt. Importing an activate or renew bundle for a machine
+// voids that machine's receipts (the device has enabled itself again, so the
+// receipt's statement is false); another machine's receipts stay. At most 16
+// wait at once; one more is
 // ErrOfflineReceiptLimit and leaves the installed bundle alone. With nothing
 // installed the most recent outstanding receipt is returned again, and with no
 // receipt either it is ErrStateMissing. A renewal still pending is dropped,

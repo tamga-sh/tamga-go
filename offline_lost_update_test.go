@@ -300,7 +300,7 @@ func TestOffline_ReceiptCallsNeverTakeTheirLockTwice(t *testing.T) {
 			if _, err := h.act.CreateDeactivationReceipt(); err != nil { // a receipt that will go stale
 				t.Fatal(err)
 			}
-			h.install() // the seat is taken again
+			h.install(asMachine(otherMachineID)) // a seat is taken again, by another machine
 			second := h.other()
 			h.now.Store(t0 + 8*day)
 
