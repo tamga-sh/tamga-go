@@ -1,0 +1,218 @@
+package tamga
+
+import "fmt"
+
+// OfflineBundleInfo is the verified envelope data of a bundle.
+type OfflineBundleInfo struct {
+	// Kind is "activate" or "renew".
+	Kind OfflineRequestKind
+	// JTI is the bundle's unique id.
+	JTI string
+	// KeyID is the kid the bundle names (informational: the signature was
+	// checked against the whole compiled-in set).
+	KeyID string
+	// LicenseID and MachineID are the licence and machine the bundle is for.
+	LicenseID string
+	MachineID string
+	// IssuedAt is the bundle's iat and ExpiresAt its exp, in Unix seconds;
+	// ExpiresAt is 0 when the files never expire.
+	IssuedAt  int64
+	ExpiresAt int64
+}
+
+// VerifiedOffline is an installed offline activation that passed every check.
+type VerifiedOffline struct {
+	// License and Machine are the verified licence file and machine file.
+	License *VerifiedLicenseFile
+	Machine *VerifiedMachineFile
+	Bundle  OfflineBundleInfo
+}
+
+// checkAgainstConfig is step 3: the bundle is for this account, product and machine.
+func (a *OfflineActivator) checkAgainstConfig(p *offlineBundlePayload) error {
+	at := p.Data.Attributes
+	if !constantTimeEqual(at.AccountID, a.cfg.AccountID) {
+		return fmt.Errorf("%w: the bundle belongs to another account", ErrInvalidPayload)
+	}
+	if !constantTimeEqual(at.ProductID, a.cfg.ProductID) {
+		return ErrProductMismatch
+	}
+	if !constantTimeEqual(at.Fingerprint, a.value) {
+		return ErrFingerprintMismatch
+	}
+	if a.cfg.LicenseID != "" && !constantTimeEqual(at.LicenseID, a.cfg.LicenseID) {
+		return ErrLicenseMismatch
+	}
+	return nil
+}
+
+// verifyPair is step 7 plus the consistency checks between the signed envelope
+// and the two files it carries.
+func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*VerifiedOffline, error) {
+	at := p.Data.Attributes
+	opts := []VerifyOption{
+		WithExpectedProductID(a.cfg.ProductID),
+		WithRequireEncrypted(),
+		WithClock(func() int64 { return now }),
+	}
+	if len(a.cfg.PolicyIDs) > 0 {
+		opts = append(opts, WithExpectedPolicyIDs(a.cfg.PolicyIDs...))
+	}
+	if a.cfg.LicenseID != "" {
+		opts = append(opts, WithExpectedLicenseID(a.cfg.LicenseID))
+	}
+	pair, err := VerifyLicenseAndMachine(at.LicenseFile, at.MachineFile, a.cfg.LicenseKey, a.value, a.cfg.TrustedKeys, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if !constantTimeEqual(pair.License.Payload.Data.ID, at.LicenseID) ||
+		!constantTimeEqual(pair.Machine.Payload.Data.ID, at.MachineID) {
+		return nil, fmt.Errorf("%w: the bundle names other ids than its files", ErrInvalidPayload)
+	}
+	exp := pair.Machine.Payload.Claims.ExpiresAt
+	if (p.Meta.EXP != nil) != (exp != 0) || (p.Meta.EXP != nil && *p.Meta.EXP != exp) {
+		return nil, fmt.Errorf("%w: the bundle expiry is not its machine file's", ErrInvalidPayload)
+	}
+	return &VerifiedOffline{
+		License: pair.License,
+		Machine: pair.Machine,
+		Bundle: OfflineBundleInfo{
+			Kind: OfflineRequestKind(at.Kind), JTI: p.Meta.JTI, KeyID: p.Meta.KID,
+			IssuedAt: p.Meta.IAT, ExpiresAt: exp, LicenseID: at.LicenseID, MachineID: at.MachineID,
+		},
+	}, nil
+}
+
+// openBundle runs steps 1 to 3 on a bundle text.
+func (a *OfflineActivator) openBundle(text string) (*offlineBundlePayload, error) {
+	env, err := parseOfflineEnvelope(trimBundle(text))
+	if err != nil {
+		return nil, err
+	}
+	payload, err := verifyOfflineEnvelope(env, a.cfg.TrustedKeys)
+	if err != nil {
+		return nil, err
+	}
+	if err := payload.checkShape(); err != nil {
+		return nil, err
+	}
+	if err := a.checkAgainstConfig(payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// ImportBundle installs the bundle that answers the pending request.
+//
+// The order is fixed and strict: the envelope signature is checked against
+// the compiled-in key set before anything inside it is decoded, and nothing
+// decrypted or parsed is returned or logged before that; then the bundle is
+// matched to the pending request (nonce and digest, constant time), screened
+// for replay and for being older than the installed one, checked against the
+// trusted time, and its licence and machine files go through
+// VerifyLicenseAndMachine with encryption required. Only then is the new state
+// stored, atomically, and the verified result returned.
+//
+// Errors: ErrOfflineBundleInvalid, ErrOfflineNoPendingRequest,
+// ErrOfflineNonceMismatch, ErrOfflineBundleRevoked, ErrOfflineBundleOutdated,
+// ErrClockRollback, ErrStateTampered, and whatever the pair verifier returns
+// (ErrProductMismatch, ErrFingerprintMismatch, *ExpiredError, ...).
+func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, error) {
+	payload, err := a.openBundle(bundleText)
+	if err != nil {
+		return nil, err
+	}
+	at := payload.Data.Attributes
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	if st.Pending == nil || st.Pending.Kind == OfflineDeactivate {
+		return nil, ErrOfflineNoPendingRequest
+	}
+	if string(st.Pending.Kind) != at.Kind ||
+		!constantTimeEqual(st.Pending.Nonce, at.RequestNonce) ||
+		!constantTimeEqual(st.Pending.Digest, at.RequestDigest) {
+		return nil, ErrOfflineNonceMismatch
+	}
+	if st.hasTombstone(payload.Meta.JTI) {
+		return nil, ErrOfflineBundleRevoked
+	}
+	if at.Kind == string(OfflineRenew) {
+		inst := st.Installed
+		if inst == nil {
+			return nil, fmt.Errorf("%w: a renewal needs an installed bundle", ErrStateMissing)
+		}
+		if !constantTimeEqual(inst.LicenseID, at.LicenseID) || !constantTimeEqual(inst.MachineID, at.MachineID) ||
+			payload.Meta.IAT <= inst.IAT {
+			return nil, ErrOfflineBundleOutdated
+		}
+	}
+	now, err := a.trustedNow(st)
+	if err != nil {
+		return nil, err
+	}
+	if payload.Meta.IAT > now+bundleIssuedSkewSeconds {
+		return nil, fmt.Errorf("%w: the bundle was issued after the trusted time", ErrFileNotYetValid)
+	}
+	verified, err := a.verifyPair(payload, now)
+	if err != nil {
+		return nil, err
+	}
+	st.Installed = &offlineInstalled{
+		Bundle: trimBundle(bundleText), JTI: payload.Meta.JTI, IAT: payload.Meta.IAT,
+		EXP: verified.Bundle.ExpiresAt, LicenseID: at.LicenseID, MachineID: at.MachineID,
+	}
+	st.Pending = nil
+	st.HighWater = max(st.HighWater, payload.Meta.IAT)
+	if err := a.save(st); err != nil {
+		return nil, err
+	}
+	return verified, nil
+}
+
+// VerifyInstalled re-verifies the installed bundle: call it at every start and
+// before every gated feature. It repeats the signature, account, product and
+// machine checks and verifies the files at the trusted time, so an expired
+// bundle is *ExpiredError and a system clock set back is ErrClockRollback.
+// Nothing installed is ErrStateMissing.
+//
+// A success raises the stored time mark to the system time (written at most
+// once a minute). If that write fails the call fails too: a mark that cannot be
+// kept is a clock check that silently stopped working.
+func (a *OfflineActivator) VerifyInstalled() (*VerifiedOffline, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	if st.Installed == nil {
+		return nil, fmt.Errorf("%w: no bundle is installed", ErrStateMissing)
+	}
+	payload, err := a.openBundle(st.Installed.Bundle)
+	if err != nil {
+		return nil, err
+	}
+	now, err := a.trustedNow(st)
+	if err != nil {
+		return nil, err
+	}
+	verified, err := a.verifyPair(payload, now)
+	if err != nil {
+		return nil, err
+	}
+	sys := a.clock()
+	if sys-st.HighWater >= highWaterPersistSeconds {
+		st.HighWater = sys
+		if err := a.save(st); err != nil {
+			return nil, err
+		}
+	} else {
+		a.memoHW = max(a.memoHW, sys)
+	}
+	return verified, nil
+}
