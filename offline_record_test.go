@@ -303,15 +303,16 @@ func TestFileStateBackend_ExistingDirectoryModeIsTheCallersToKeep(t *testing.T) 
 	if runtime.GOOS == "windows" {
 		t.Skip("mode bits are not meaningful on Windows")
 	}
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o755); err != nil {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o750); err != nil { // not the 0700 the backend would create
 		t.Fatal(err)
 	}
+	before, _ := os.Stat(dir)
 	fb, _ := tamga.NewFileStateBackend(dir)
 	if err := fb.Store([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if info, _ := os.Stat(dir); info.Mode().Perm() != 0o755 {
-		t.Fatalf("an existing directory was re-chmodded to %v", info.Mode().Perm())
+	if info, _ := os.Stat(dir); info.Mode().Perm() != before.Mode().Perm() {
+		t.Fatalf("an existing directory was re-chmodded from %v to %v", before.Mode().Perm(), info.Mode().Perm())
 	}
 }
