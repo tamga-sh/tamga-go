@@ -254,3 +254,55 @@ func checkRejectedBundleVector(t *testing.T, f bundleVectorFile, c bundleVectorC
 		t.Fatalf("state after the refusal = %+v, %v", st, serr)
 	}
 }
+
+// A4/A15 through the documented public constructor: a key the set marks
+// retired may vouch for an installed bundle but not for a new import.
+func TestOfflineBundleVectors_ARetiredKeyFromThePublicConstructorIsRefusedAtImportAndAcceptedAtVerify(t *testing.T) {
+	var f bundleVectorFile
+	readVectorFile(t, "offline-bundle-v1.json", &f)
+	_, _, requests := vectorRequests(t)
+	var activate bundleVectorCase
+	for _, c := range f.Cases {
+		if c.Name == "valid_activate" {
+			activate = c
+		}
+	}
+	spki := activate.TrustedKeys[0]
+	keySet := func(status string) *tamga.SigningKeySet {
+		set := tamga.NewSigningKeySet([]tamga.SigningKey{{
+			ID: f.Key.KID, Type: "signing-keys",
+			Attributes: tamga.SigningKeyAttributes{Algorithm: "ml_dsa_87", PublicKey: spki, Status: status},
+		}})
+		if set.Len() != 1 {
+			t.Fatalf("the %s key was not accepted", status)
+		}
+		return set
+	}
+	var clock atomic.Int64
+	clock.Store(vectorIssuedAt + 100)
+	state := &tamga.MemoryStateBackend{}
+	account, product, _ := vectorRequests(t)
+	activator := func(keys *tamga.SigningKeySet) *tamga.OfflineActivator {
+		a, err := tamga.NewOfflineActivator(tamga.OfflineConfig{
+			AccountID: account, ProductID: product, LicenseKey: f.LicenceKey, Fingerprint: tamga.CustomFingerprint(f.Fingerprint),
+			TrustedKeys: keys, State: state, Clock: clock.Load,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	retired := activator(keySet("retired"))
+	pendFor(t, retired, tamga.OfflineActivate, requests["valid_activate"], vectorIssuedAt)
+	if _, err := retired.ImportBundle(activate.Bundle); !errors.Is(err, tamga.ErrOfflineBundleInvalid) {
+		t.Fatalf("a retired key imported a bundle: %v", err)
+	}
+	live := activator(keySet("active"))
+	if _, err := live.ImportBundle(activate.Bundle); err != nil {
+		t.Fatalf("an active key was refused: %v", err)
+	}
+	if _, err := activator(keySet("retired")).VerifyInstalled(); err != nil {
+		t.Fatalf("a retired key must keep an installed bundle verifying: %v", err)
+	}
+}
