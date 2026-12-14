@@ -90,8 +90,10 @@ const (
 // Windows applies the directory's ACL); a directory that already exists is
 // never re-chmodded, its mode is the caller's. A directory or other
 // non-regular entry at the state path is damage (ErrStateTampered on Load) that
-// the backend never deletes: Store names the path and asks for its removal. Reads refuse a symbolic link, a file
-// that is not regular and anything over 2 MiB.
+// the backend never deletes: Store names the path and asks for its removal. A
+// symbolic link there is also ErrStateTampered on Load, but Store replaces the
+// link itself, which is how the recovery from it works. Reads refuse a symbolic
+// link, a file that is not regular and anything over 2 MiB.
 type FileStateBackend struct {
 	// syncDir flushes the directory after the rename; nil means syncDirectory.
 	// A field so a test can make it fail.
@@ -183,7 +185,10 @@ func (f *FileStateBackend) Store(data []byte) error {
 		return fmt.Errorf("tamga: write offline state: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	if info, lerr := root.Lstat(offlineStateFileName); lerr == nil && !info.Mode().IsRegular() {
+	// A symlink is replaced (the rename below swaps the link itself, it never
+	// follows it); a directory, pipe, socket or device is damage that is never
+	// deleted, so the caller is asked to remove it.
+	if info, lerr := root.Lstat(offlineStateFileName); lerr == nil && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0 {
 		return fmt.Errorf("tamga: write offline state: %s is not a regular file; remove it and try again",
 			filepath.Join(f.dir, offlineStateFileName))
 	}
