@@ -135,70 +135,90 @@ func (f offlineRequestFields) validate() error {
 	return nil
 }
 
-// encode renders the payload JSON by hand, in wire order: encoding/json would
-// sort nothing here but also escapes U+2028 and has no member-omission rule
-// matching the spec, and the bytes must equal what another SDK produces.
+// encode renders the payload JSON by hand, in wire order. encoding/json is not
+// used for one reason: it always writes U+2028 and U+2029 as \u2028 and \u2029,
+// while serde_json (the server, and so the cross-SDK vectors) writes them raw,
+// and the request text must be byte-equal across SDKs because its SHA-256 is the
+// request digest the bundle echoes.
 func (f offlineRequestFields) encode() ([]byte, error) {
 	if err := f.validate(); err != nil {
 		return nil, err
 	}
-	var b bytes.Buffer
-	b.WriteString(`{"v":` + strconv.Itoa(offlineRequestVersion))
-	member := func(name, value string) {
-		b.WriteString(`,"` + name + `":`)
-		writeJSONString(&b, value)
+	var w requestWriter
+	w.b.WriteString(`{"v":` + strconv.Itoa(offlineRequestVersion))
+	w.member("kind", string(f.kind))
+	w.member("account_id", f.accountID)
+	w.member("product_id", f.productID)
+	w.nullable("license_id", f.licenseID)
+	w.nullable("machine_id", f.machineID)
+	w.member("fingerprint", f.fingerprint)
+	w.fingerprintMeta(f.scheme, f.source)
+	w.machine(f.machine)
+	w.member("nonce", f.nonce)
+	w.b.WriteString(`,"iat":` + strconv.FormatInt(f.iat, 10))
+	w.member("sdk", f.sdk)
+	w.b.WriteByte('}')
+	return w.b.Bytes(), nil
+}
+
+// requestWriter appends the members of the tor1 payload.
+type requestWriter struct {
+	b bytes.Buffer
+}
+
+func (w *requestWriter) member(name, value string) {
+	w.b.WriteString(`,"` + name + `":`)
+	writeJSONString(&w.b, value)
+}
+
+// nullable writes the member as null when value is empty.
+func (w *requestWriter) nullable(name, value string) {
+	if value == "" {
+		w.b.WriteString(`,"` + name + `":null`)
+		return
 	}
-	nullable := func(name, value string) {
-		if value == "" {
-			b.WriteString(`,"` + name + `":null`)
-			return
-		}
-		member(name, value)
+	w.member(name, value)
+}
+
+// fingerprintMeta writes {"scheme", "source"?}: the source is left out when the
+// fingerprint has none, and "strength" is never sent.
+func (w *requestWriter) fingerprintMeta(scheme, source string) {
+	w.b.WriteString(`,"fingerprint_meta":{"scheme":`)
+	writeJSONString(&w.b, scheme)
+	if source != "" {
+		w.b.WriteString(`,"source":`)
+		writeJSONString(&w.b, source)
 	}
-	member("kind", string(f.kind))
-	member("account_id", f.accountID)
-	member("product_id", f.productID)
-	nullable("license_id", f.licenseID)
-	nullable("machine_id", f.machineID)
-	member("fingerprint", f.fingerprint)
-	b.WriteString(`,"fingerprint_meta":{"scheme":`)
-	writeJSONString(&b, f.scheme)
-	if f.source != "" {
-		b.WriteString(`,"source":`)
-		writeJSONString(&b, f.source)
-	}
-	b.WriteString(`},"machine":{`)
+	w.b.WriteByte('}')
+}
+
+// machine writes the machine object with the members that are set.
+func (w *requestWriter) machine(m OfflineMachineInfo) {
+	w.b.WriteString(`,"machine":{`)
 	first := true
-	field := func(name string, write func()) {
+	field := func(name, rendered string) {
 		if !first {
-			b.WriteByte(',')
+			w.b.WriteByte(',')
 		}
 		first = false
-		b.WriteString(`"` + name + `":`)
-		write()
+		w.b.WriteString(`"` + name + `":` + rendered)
 	}
-	str := func(name, v string) {
-		if v != "" {
-			field(name, func() { writeJSONString(&b, v) })
+	for _, e := range []struct{ name, value string }{{"name", m.Name}, {"hostname", m.Hostname}, {"platform", m.Platform}} {
+		if e.value != "" {
+			var q bytes.Buffer
+			writeJSONString(&q, e.value)
+			field(e.name, q.String())
 		}
 	}
-	num := func(name string, v int64) {
-		if v != 0 {
-			field(name, func() { b.WriteString(strconv.FormatInt(v, 10)) })
+	for _, e := range []struct {
+		name  string
+		value int64
+	}{{"cores", int64(m.Cores)}, {"memory", m.Memory}, {"disk", m.Disk}} {
+		if e.value != 0 {
+			field(e.name, strconv.FormatInt(e.value, 10))
 		}
 	}
-	str("name", f.machine.Name)
-	str("hostname", f.machine.Hostname)
-	str("platform", f.machine.Platform)
-	num("cores", int64(f.machine.Cores))
-	num("memory", f.machine.Memory)
-	num("disk", f.machine.Disk)
-	b.WriteByte('}')
-	member("nonce", f.nonce)
-	b.WriteString(`,"iat":` + strconv.FormatInt(f.iat, 10))
-	member("sdk", f.sdk)
-	b.WriteByte('}')
-	return b.Bytes(), nil
+	w.b.WriteByte('}')
 }
 
 // writeJSONString writes s as a JSON string the way serde_json does: only the
