@@ -327,17 +327,35 @@ type OfflineReceipt struct {
 	Request *OfflineRequest
 	// JTI is the id of the bundle the receipt released; it keys
 	// ClearDeactivationReceipt.
-	JTI       string
+	JTI string
+	// LicenseID and MachineID are the licence and machine whose seat the
+	// receipt releases.
 	LicenseID string
 	MachineID string
+	// Created is when the text of Request was issued, in Unix seconds. A
+	// receipt older than a week is re-minted when shown (see PendingReceipts),
+	// so this moves forward then.
+	Created int64
 }
 
+// receiptRemintAge is how old a receipt's request may get before it is shown
+// as a fresh one: the server refuses a request older than 30 days.
+const receiptRemintAge = 7 * 24 * 3600
+
 // PendingReceipts returns every deactivation receipt still waiting to be
-// delivered, oldest first, exactly as created. The list is empty when none is.
+// delivered, oldest first. The list is empty when none is. A receipt whose
+// request is more than 7 days old is re-minted first (fresh nonce and issue
+// time, same jti, licence and machine) and stored, because the server answers
+// OFFLINE_REQUEST_EXPIRED to a request older than 30 days and an expired
+// receipt would leave its seat taken.
 func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st, _, err := a.load()
+	if err != nil {
+		return nil, err
+	}
+	st, err = a.remintStaleReceipts(st)
 	if err != nil {
 		return nil, err
 	}
@@ -347,9 +365,41 @@ func (a *OfflineActivator) PendingReceipts() ([]OfflineReceipt, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, OfflineReceipt{Request: req, JTI: r.JTI, LicenseID: r.LicenseID, MachineID: r.MachineID})
+		out = append(out, OfflineReceipt{Request: req, JTI: r.JTI, LicenseID: r.LicenseID, MachineID: r.MachineID, Created: r.Created})
 	}
 	return out, nil
+}
+
+// remintStaleReceipts replaces the request of every receipt older than
+// receiptRemintAge by a fresh one for the same jti, licence and machine, and
+// stores the record when anything changed. The caller holds a.mu.
+func (a *OfflineActivator) remintStaleReceipts(st offlineState) (offlineState, error) {
+	now := a.clock()
+	receipts := slices.Clone(st.Receipts)
+	changed := false
+	for i, r := range receipts {
+		if now-r.Created <= receiptRemintAge {
+			continue
+		}
+		f, err := a.fields(OfflineDeactivate, r.LicenseID, r.MachineID, OfflineMachineInfo{}, now)
+		if err != nil {
+			return st, err
+		}
+		req, _, err := finishOfflineRequest(f, a.cfg.PageBaseURL)
+		if err != nil {
+			return st, err
+		}
+		receipts[i].Text, receipts[i].Created = req.Text, now
+		changed = true
+	}
+	if !changed {
+		return st, nil
+	}
+	st.Receipts = receipts
+	if err := a.save(st, false); err != nil {
+		return st, err
+	}
+	return st, nil
 }
 
 // ClearDeactivationReceipt forgets the receipt of the bundle with this jti.
@@ -476,8 +526,11 @@ func (a *OfflineActivator) CreateDeactivationReceipt() (*OfflineRequest, error) 
 	}
 	inst := st.Installed
 	if inst == nil {
-		if n := len(st.Receipts); n > 0 {
-			return a.showAgain(OfflineDeactivate, st.Receipts[n-1].Text)
+		if len(st.Receipts) > 0 {
+			if st, err = a.remintStaleReceipts(st); err != nil {
+				return nil, err
+			}
+			return a.showAgain(OfflineDeactivate, st.Receipts[len(st.Receipts)-1].Text)
 		}
 		return nil, fmt.Errorf("%w: there is no installed bundle to deactivate", ErrStateMissing)
 	}

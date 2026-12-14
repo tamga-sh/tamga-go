@@ -201,3 +201,52 @@ func TestOffline_ReceiptStoresBeforeItReturns(t *testing.T) {
 		t.Fatalf("a failed receipt must leave the licence installed: %v", err)
 	}
 }
+
+// A21: the server refuses a request older than 30 days, so a receipt that has
+// waited a week is re-minted (fresh nonce and iat, same jti) whenever it is shown.
+func TestOffline_AReceiptOlderThanAWeekIsReMintedWhenShown(t *testing.T) {
+	const day = int64(24 * 3600)
+	h := newHarness(t)
+	installed := h.install()
+	first, err := h.act.CreateDeactivationReceipt()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.now.Store(t0 + 6*day)
+	list, err := h.act.PendingReceipts()
+	if err != nil || len(list) != 1 || list[0].Request.Text != first.Text || list[0].Created != t0 {
+		t.Fatalf("a six-day-old receipt must be shown unchanged: %+v, %v", list, err)
+	}
+
+	h.now.Store(t0 + 7*day + 1)
+	list, err = h.act.PendingReceipts()
+	if err != nil || len(list) != 1 {
+		t.Fatalf("PendingReceipts = %+v, %v", list, err)
+	}
+	got := list[0]
+	if got.Request.Text == first.Text || got.Created != t0+7*day+1 || got.JTI != installed.Bundle.JTI ||
+		got.LicenseID != installed.Bundle.LicenseID || got.MachineID != installed.Bundle.MachineID {
+		t.Fatalf("receipt was not re-minted correctly: %+v", got)
+	}
+	old, fresh := decodeRequest(t, first.Text), decodeRequest(t, got.Request.Text)
+	if fresh["kind"] != "deactivate" || fresh["nonce"] == old["nonce"] || fresh["iat"] != float64(t0+7*day+1) ||
+		fresh["license_id"] != old["license_id"] || fresh["machine_id"] != old["machine_id"] {
+		t.Fatalf("payload old %v new %v", old, fresh)
+	}
+	// Stored, not re-minted per call: the same text comes back, also after a restart.
+	again, err := h.other().PendingReceipts()
+	if err != nil || len(again) != 1 || again[0].Request.Text != got.Request.Text || again[0].Created != got.Created {
+		t.Fatalf("the re-minted receipt was not stored: %+v, %v", again, err)
+	}
+
+	// create_request(deactivate) with nothing installed shows the same fresh text.
+	h.now.Store(t0 + 15*day)
+	shown, err := h.act.CreateDeactivationReceipt()
+	if err != nil || shown.Text == got.Request.Text || decodeRequest(t, shown.Text)["iat"] != float64(t0+15*day) {
+		t.Fatalf("CreateDeactivationReceipt did not re-mint a stale receipt: %v", err)
+	}
+	if st, _ := h.act.Status(); !st.ReceiptOutstanding {
+		t.Fatalf("status = %+v", st)
+	}
+}
