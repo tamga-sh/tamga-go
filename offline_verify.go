@@ -154,6 +154,9 @@ func (a *OfflineActivator) ImportBundle(bundleText string) (*VerifiedOffline, er
 		// A bundle issued before the request existed cannot be its answer.
 		return nil, ErrOfflineNonceMismatch
 	}
+	if at.Kind == string(OfflineActivate) && st.Installed != nil {
+		return nil, ErrOfflineAlreadyInstalled
+	}
 	if at.Kind == string(OfflineRenew) {
 		inst := st.Installed
 		if inst == nil {

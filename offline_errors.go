@@ -37,6 +37,10 @@ var (
 	// needs (no installed bundle to verify, renew or deactivate). Recovery is a
 	// new activation request: the server adopts the same machine, no new seat.
 	ErrStateMissing = errors.New("tamga: STATE_MISSING: there is no offline activation on this machine")
+	// ErrOfflineAlreadyInstalled: an activation was asked for (a request, or an
+	// activate bundle to import) while a bundle is installed. Renew it or
+	// deactivate it first; silently replacing it would strand its seat.
+	ErrOfflineAlreadyInstalled = errors.New("tamga: OFFLINE_ALREADY_INSTALLED: a bundle is already installed; renew or deactivate it first")
 	// ErrOfflineReceiptLimit: 16 deactivation receipts are already waiting to be
 	// delivered. The installed bundle is untouched; clear a delivered receipt
 	// (ClearDeactivationReceipt) and deactivate again.

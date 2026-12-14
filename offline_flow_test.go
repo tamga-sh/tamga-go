@@ -2,6 +2,8 @@ package tamga_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -134,17 +136,52 @@ func TestOffline_DiscardPendingMakesTheNextRequestNew(t *testing.T) {
 	wantErr(t, err, tamga.ErrOfflineNonceMismatch)
 }
 
-func TestOffline_ARequestOfTheOtherKindReplacesThePendingOne(t *testing.T) {
+func TestOffline_ActivationIsRefusedWhileABundleIsInstalled(t *testing.T) {
 	h := newHarness(t)
 	h.install(longLived)
-	renew := h.request(tamga.OfflineRenew)
-	pending, err := h.act.PendingRequest()
-	if err != nil || pending.Text != renew.Text || pending.Kind != tamga.OfflineRenew {
-		t.Fatalf("pending = %+v, %v", pending, err)
+	_, err := h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{})
+	wantErr(t, err, tamga.ErrOfflineAlreadyInstalled)
+	if st, _ := h.act.Status(); st.State != tamga.OfflineInstalled || st.PendingKind != "" {
+		t.Fatalf("a refused request changed the state: %+v", st)
 	}
-	activate := h.request(tamga.OfflineActivate)
-	if activate.Text == renew.Text {
-		t.Fatal("an activation request must replace a pending renewal")
+	if _, err = h.act.VerifyInstalled(); err != nil {
+		t.Fatal(err)
+	}
+	// Renew and deactivate stay available, and after deactivating an activation is allowed.
+	if _, err = h.act.CreateRequest(tamga.OfflineRenew, tamga.OfflineMachineInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.act.CreateDeactivationReceipt(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.act.CreateRequest(tamga.OfflineActivate, tamga.OfflineMachineInfo{}); err != nil {
+		t.Fatalf("activation after deactivation: %v", err)
+	}
+}
+
+func TestOffline_ImportOfAnActivateBundleOverAnInstalledOneIsRefused(t *testing.T) {
+	h := newHarness(t)
+	first := h.install(longLived)
+	// A pending activation next to an installed bundle cannot be made through the
+	// API any more, so it is planted the way an old or hand-edited record could hold it.
+	stranger := newHarness(t)
+	req := stranger.request(tamga.OfflineActivate)
+	payload := decodeRequest(t, req.Text)
+	sum := sha256.Sum256([]byte(req.Text))
+	tamga.RewriteOfflineState(t, h.act, func(m map[string]any) {
+		m["pending"] = map[string]any{
+			"kind": "activate", "nonce": payload["nonce"], "digest": hex.EncodeToString(sum[:]),
+			"text": req.Text, "created": float64(t0),
+		}
+	})
+	second := h.bundle(req, func(s *tamgatest.OfflineBundleSpec) {
+		s.Claims = tamgatest.Claims{IssuedAt: time.Unix(t0, 0), ExpiresAt: time.Unix(t0+9000, 0)}
+	})
+	_, err := h.other().ImportBundle(second)
+	wantErr(t, err, tamga.ErrOfflineAlreadyInstalled)
+	got, err := h.other().VerifyInstalled()
+	if err != nil || got.Bundle.JTI != first.Bundle.JTI {
+		t.Fatalf("the installed bundle was disturbed: %v", err)
 	}
 }
 

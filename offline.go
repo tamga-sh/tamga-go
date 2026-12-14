@@ -391,9 +391,11 @@ func (a *OfflineActivator) fields(kind OfflineRequestKind, licenseID, machineID 
 // pending one. It is idempotent: while a request of the same kind is already
 // pending, that same request is returned (info is not consulted again), so a
 // caller that restarts does not strand the bundle the customer is about to
-// bring back. A pending request of the other kind is replaced; DiscardPending
-// drops one explicitly. A renewal needs an installed bundle (ErrStateMissing
-// otherwise). Deactivation has its own call, CreateDeactivationReceipt.
+// bring back; DiscardPending drops one explicitly. A renewal needs an installed
+// bundle (ErrStateMissing otherwise) and an activation is refused while one is
+// installed (ErrOfflineAlreadyInstalled): renew it or deactivate it first, so a
+// seat is never silently stranded. Deactivation has its own call,
+// CreateDeactivationReceipt.
 //
 // Outstanding deactivation receipts are never touched, so a device can
 // activate again while an old seat is still being released.
@@ -420,6 +422,9 @@ func (a *OfflineActivator) CreateRequest(kind OfflineRequestKind, info OfflineMa
 		// time mark too, so "the mark is reset" holds in this process as well.
 		st = offlineState{V: offlineStateVersion}
 		a.memoHW = 0
+	}
+	if kind == OfflineActivate && st.Installed != nil {
+		return nil, ErrOfflineAlreadyInstalled
 	}
 	now := a.clock()
 	if pending := st.livePending(now); pending != nil && pending.Kind == kind {
