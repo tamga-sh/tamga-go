@@ -1303,3 +1303,16 @@ func TestOffline_RedactedStructuredForms(t *testing.T) {
 		}
 	}
 }
+
+func TestOffline_TheEnvelopeFingerprintIsCheckedOnItsOwn(t *testing.T) {
+	h := newHarness(t)
+	req := h.request(tamga.OfflineActivate)
+	// Only the signed envelope names another device: the files inside still fit
+	// this one, so the pair verifier alone would accept the bundle.
+	b := h.mutate(h.bundle(req), func(p map[string]any) { attrs(p)["fingerprint"] = "someone-else" })
+	_, err := h.act.ImportBundle(b)
+	wantErr(t, err, tamga.ErrFingerprintMismatch)
+	if st, _ := h.act.Status(); st.State != tamga.OfflinePending {
+		t.Fatalf("a refused bundle changed the state: %+v", st)
+	}
+}
