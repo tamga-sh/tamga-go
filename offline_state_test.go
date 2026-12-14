@@ -2,9 +2,11 @@ package tamga
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -482,5 +484,36 @@ func TestOfflineState_TamperIsDetectedInEveryRegionAndEveryTruncation(t *testing
 	}
 	if got, err := testSealer().open(blob); err != nil || got.HighWater != 7 {
 		t.Fatalf("the untouched record must still open: %v", err)
+	}
+}
+
+func TestSecretString_RendersRedactedEverywhere(t *testing.T) {
+	type holder struct {
+		Key secretString
+		N   int
+	}
+	h := holder{Key: "super-secret", N: 7}
+	var buf bytes.Buffer
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
+		fmt.Fprintf(&buf, verb, h)
+		fmt.Fprintf(&buf, verb, h.Key)
+		fmt.Fprintf(&buf, verb, &h)
+	}
+	raw, err := json.Marshal(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf.Write(raw)
+	text, _ := h.Key.MarshalText()
+	buf.Write(text)
+	slog.New(slog.NewJSONHandler(&buf, nil)).Info("x", "k", h.Key, "h", h)
+	if strings.Contains(buf.String(), "super-secret") || strings.Contains(buf.String(), "7365637265") {
+		t.Fatalf("the secret leaked: %s", buf.String())
+	}
+	if h.Key.reveal() != "super-secret" {
+		t.Fatal("reveal must return the value")
+	}
+	if got := fmt.Sprintf("%+v", testSealer()); strings.Contains(got, "LK") || !strings.Contains(got, "REDACTED") {
+		t.Fatalf("sealer = %s", got)
 	}
 }

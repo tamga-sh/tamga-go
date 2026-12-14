@@ -61,7 +61,7 @@ func (a *OfflineActivator) verifyPair(p *offlineBundlePayload, now int64) (*Veri
 	if a.cfg.LicenseID != "" {
 		opts = append(opts, WithExpectedLicenseID(a.cfg.LicenseID))
 	}
-	pair, err := VerifyLicenseAndMachine(at.LicenseFile, at.MachineFile, a.cfg.LicenseKey, a.value, a.cfg.TrustedKeys, opts...)
+	pair, err := VerifyLicenseAndMachine(at.LicenseFile, at.MachineFile, a.key.reveal(), a.value, a.cfg.TrustedKeys, opts...)
 	if err != nil {
 		return nil, err
 	}

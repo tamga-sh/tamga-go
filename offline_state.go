@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -101,14 +102,14 @@ func (s offlineState) hasTombstone(jti string) bool {
 // derived from the licence key, so the file is useless without it and cannot be
 // edited, nor moved to another account, product or machine.
 type offlineStateSealer struct {
-	licenseKey  string
+	licenseKey  secretString
 	accountID   string
 	productID   string
 	fingerprint string
 }
 
 func (z offlineStateSealer) key() ([32]byte, error) {
-	return internalcrypto.DeriveOfflineStateKey(z.licenseKey, z.accountID, z.productID, z.fingerprint)
+	return internalcrypto.DeriveOfflineStateKey(z.licenseKey.reveal(), z.accountID, z.productID, z.fingerprint)
 }
 
 func (z offlineStateSealer) seal(st offlineState) ([]byte, error) {
@@ -157,7 +158,7 @@ func (z offlineStateSealer) open(blob []byte) (offlineState, error) {
 	if decErr := dec.Decode(&st); decErr != nil {
 		return zero, fmt.Errorf("%w: malformed record", ErrStateTampered)
 	}
-	if _, tokErr := dec.Token(); tokErr != io.EOF {
+	if _, tokErr := dec.Token(); !errors.Is(tokErr, io.EOF) {
 		return zero, fmt.Errorf("%w: trailing data in the record", ErrStateTampered)
 	}
 	if st.V != offlineStateVersion {

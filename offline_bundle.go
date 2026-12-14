@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -86,7 +87,7 @@ func parseOfflineEnvelope(text string) (offlineEnvelope, error) {
 	if err := dec.Decode(&env); err != nil {
 		return env, ErrOfflineBundleInvalid
 	}
-	if _, err := dec.Token(); err != io.EOF {
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return env, ErrOfflineBundleInvalid
 	}
 	if env.Alg != AlgBase64MLDSA87 {

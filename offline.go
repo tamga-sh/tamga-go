@@ -74,17 +74,23 @@ type OfflineConfig struct {
 //
 // It is safe for concurrent use inside one process. Two processes sharing one
 // state store are not coordinated.
+//
+// Use it through the pointer NewOfflineActivator returns; a copy is rejected by
+// go vet. The licence key is held in a redacting type and not kept in the copy
+// of the configuration the activator keeps.
 type OfflineActivator struct {
+	_         noCopy
 	state     StateBackend
 	clock     func() int64
 	sealer    offlineStateSealer
 	scheme    string
 	source    string
 	value     string
+	key       secretString
 	cfg       OfflineConfig
-	mu        sync.Mutex
 	tolerance int64
 	memoHW    int64
+	mu        sync.Mutex
 }
 
 // NewOfflineActivator validates cfg and returns an activator.
@@ -121,13 +127,16 @@ func NewOfflineActivator(cfg OfflineConfig) (*OfflineActivator, error) {
 			return nil, err
 		}
 	}
+	key := secretString(cfg.LicenseKey)
+	cfg.LicenseKey = ""
 	a := &OfflineActivator{
+		key:       key,
 		cfg:       cfg,
 		state:     cfg.State,
 		clock:     cfg.Clock,
 		tolerance: int64(tolerance / time.Second),
 		value:     value, scheme: scheme, source: source,
-		sealer: offlineStateSealer{licenseKey: cfg.LicenseKey, accountID: cfg.AccountID, productID: cfg.ProductID, fingerprint: value},
+		sealer: offlineStateSealer{licenseKey: key, accountID: cfg.AccountID, productID: cfg.ProductID, fingerprint: value},
 	}
 	if a.clock == nil {
 		a.clock = func() int64 { return time.Now().Unix() }
