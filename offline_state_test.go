@@ -239,17 +239,27 @@ func TestFileStateBackend_Errors(t *testing.T) {
 
 func TestDefaultOfflineStateDir_PerPlatform(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
-	home := func() (string, error) { return "/home/u", nil }
+	// Absolute on the host that runs the test: on Windows "/xdg" has no drive,
+	// so the function under test would (rightly) not treat it as absolute.
+	abs := func(p string) string {
+		a, err := filepath.Abs(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	homeDir, xdg := abs("/home/u"), abs("/xdg")
+	home := func() (string, error) { return homeDir, nil }
 	sub := filepath.Join("tamga", testAcct, testProd)
 	cases := []struct {
 		goos string
 		env  map[string]string
 		want string
 	}{
-		{"linux", map[string]string{"XDG_DATA_HOME": "/xdg"}, filepath.Join("/xdg", sub)},
-		{"linux", nil, filepath.Join("/home/u", ".local", "share", sub)},
-		{"linux", map[string]string{"XDG_DATA_HOME": "relative"}, filepath.Join("/home/u", ".local", "share", sub)},
-		{"darwin", nil, filepath.Join("/home/u", "Library", "Application Support", sub)},
+		{"linux", map[string]string{"XDG_DATA_HOME": xdg}, filepath.Join(xdg, sub)},
+		{"linux", nil, filepath.Join(homeDir, ".local", "share", sub)},
+		{"linux", map[string]string{"XDG_DATA_HOME": "relative"}, filepath.Join(homeDir, ".local", "share", sub)},
+		{"darwin", nil, filepath.Join(homeDir, "Library", "Application Support", sub)},
 		{"windows", map[string]string{"LOCALAPPDATA": `C:\Users\u\AppData\Local`}, filepath.Join(`C:\Users\u\AppData\Local`, sub)},
 	}
 	for _, c := range cases {
@@ -551,10 +561,14 @@ func TestFileStateBackend_LoadRefusesAFileSwappedAfterTheCheck(t *testing.T) {
 	}
 	fb2.afterLstat = func() {
 		path := filepath.Join(dir2, offlineStateFileName)
-		if err := os.Remove(path); err != nil {
+		// Create the replacement while the original still exists and rename it
+		// over: remove-then-create can hand the new file the old inode number,
+		// which os.SameFile cannot tell apart (it did on the CI filesystem).
+		next := path + ".next"
+		if err := os.WriteFile(next, []byte("replaced"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte("replaced"), 0o600); err != nil {
+		if err := os.Rename(next, path); err != nil {
 			t.Fatal(err)
 		}
 	}
