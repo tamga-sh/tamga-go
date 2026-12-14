@@ -27,9 +27,3 @@ func (secretString) MarshalJSON() ([]byte, error) { return json.Marshal(redacted
 func (secretString) MarshalText() ([]byte, error) { return []byte(redactedKey), nil }
 
 func (s secretString) reveal() string { return string(s) }
-
-// noCopy makes `go vet` (copylocks) reject a copy of the struct that embeds it.
-type noCopy struct{}
-
-func (*noCopy) Lock()   {}
-func (*noCopy) Unlock() {}

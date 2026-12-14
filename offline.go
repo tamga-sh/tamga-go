@@ -76,10 +76,9 @@ type OfflineConfig struct {
 // state store are not coordinated.
 //
 // Use it through the pointer NewOfflineActivator returns; a copy is rejected by
-// go vet. The licence key is held in a redacting type and not kept in the copy
-// of the configuration the activator keeps.
+// go vet (it holds a sync.Mutex). The licence key is held in a redacting type
+// and not kept in the copy of the configuration the activator keeps.
 type OfflineActivator struct {
-	_         noCopy
 	state     StateBackend
 	clock     func() int64
 	sealer    offlineStateSealer
