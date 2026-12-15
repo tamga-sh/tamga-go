@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.0](https://github.com/tamga-sh/tamga-go/compare/v1.7.1...v1.8.0) (2026-12-15)
+
+
+### Features
+
+* offline (air-gapped) activation with tor1 requests and signed bundles ([#57](https://github.com/tamga-sh/tamga-go/issues/57)) ([e136ef7](https://github.com/tamga-sh/tamga-go/commit/e136ef7979d30b88e46471c535ebedc57cd0e1e5))
+
+
+### Bug Fixes
+
+* offline G-INT follow-ups (receipt voiding, per-SDK state file name, request field limits, recovery docs) ([2e384bc](https://github.com/tamga-sh/tamga-go/commit/2e384bca1834c2f6e7b142cf5ef992e9da7250df))
+
 ## [1.7.1](https://github.com/tamga-sh/tamga-go/compare/v1.7.0...v1.7.1) (2026-12-11)
 
 
