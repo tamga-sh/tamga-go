@@ -148,6 +148,12 @@ type DownloadArtifactOptions struct {
 	// a sub-second TTL would truncate to 0 and be refused by the server as
 	// out of range — validate rejects it locally instead, naming the field.
 	TTL time.Duration
+	// MaxBytes refuses an artifact larger than this in DownloadArtifactTo and
+	// DownloadArtifactFile (ErrArtifactTooLarge). Zero, the default, sets no
+	// limit of its own: the download is then bounded only by the artifact's
+	// filesize, and not at all when it publishes none. DownloadArtifact ignores
+	// it.
+	MaxBytes int64
 }
 
 // query renders the options as the wire query string.
@@ -287,7 +293,11 @@ func fetchFromStorage(ctx context.Context, hc *http.Client, rawURL string, heade
 	for name, values := range header {
 		req.Header[name] = values
 	}
-	resp, err := hc.Do(req)
+	// A presigned URL answers with the bytes. A redirect would move the request
+	// to a host the server did not sign, so it is reported, not followed.
+	unfollowing := *hc
+	unfollowing.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := unfollowing.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tamga: request failed: %w", redactURLError(err))
 	}

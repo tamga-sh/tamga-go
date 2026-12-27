@@ -187,3 +187,68 @@ func TestDownloadArtifactFile_IdleTimeoutRemovesPartial(t *testing.T) {
 	}
 	assertDirEntries(t, dir)
 }
+
+func TestDownloadArtifact_DoesNotFollowStorageRedirect(t *testing.T) {
+	followed := 0
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { followed++ }))
+	t.Cleanup(target.Close)
+	var base string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/storage" {
+			http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"id":"art-1","type":"artifacts","attributes":{"redirectUrl":%q}}}`, base+"/storage")
+	}))
+	base = server.URL
+	t.Cleanup(server.Close)
+	c, err := New("acct-123", WithBaseURL(server.URL), WithLicenseKey("lic-abc"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	body, err := c.DownloadArtifact(context.Background(), "art-1", DownloadArtifactOptions{})
+
+	if err == nil {
+		_ = body.Close()
+		t.Fatal("DownloadArtifact() followed a redirect")
+	}
+	if followed != 0 {
+		t.Fatalf("redirect target was requested %d times", followed)
+	}
+}
+
+func TestDownloadArtifactTo_MaxBytes(t *testing.T) {
+	payload := []byte("0123456789")
+	sum := sha256.Sum256(payload)
+	for _, tc := range []struct {
+		filesize any
+		name     string
+		limit    int64
+		tooLarge bool
+		fetched  int
+	}{
+		{name: "published size over the limit", filesize: len(payload), limit: 9, tooLarge: true},
+		{name: "unpublished size over the limit", limit: 9, tooLarge: true, fetched: 1},
+		{name: "exactly the limit", limit: 10, fetched: 1},
+		{name: "no limit", fetched: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &artifactServer{checksum: hex.EncodeToString(sum[:]), filesize: tc.filesize, body: payload}
+			c := s.start(t)
+			var out bytes.Buffer
+
+			_, err := c.DownloadArtifactTo(context.Background(), "art-1", &out, DownloadArtifactOptions{MaxBytes: tc.limit})
+
+			if got := errors.Is(err, ErrArtifactTooLarge); got != tc.tooLarge || (!tc.tooLarge && err != nil) {
+				t.Fatalf("error = %v, tooLarge want %v", err, tc.tooLarge)
+			}
+			if tc.limit > 0 && int64(out.Len()) > tc.limit {
+				t.Fatalf("wrote %d bytes past the limit %d", out.Len(), tc.limit)
+			}
+			if s.storage != tc.fetched {
+				t.Fatalf("storage requests = %d, want %d", s.storage, tc.fetched)
+			}
+		})
+	}
+}

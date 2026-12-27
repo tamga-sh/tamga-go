@@ -29,6 +29,10 @@ var ErrArtifactIntegrity = errors.New("tamga: downloaded artifact does not match
 // not a SHA-256, SHA-384 or SHA-512 digest in hex or base64.
 var ErrArtifactNotVerifiable = errors.New("tamga: artifact has no usable checksum")
 
+// ErrArtifactTooLarge is returned when an artifact exceeds
+// DownloadArtifactOptions.MaxBytes.
+var ErrArtifactTooLarge = errors.New("tamga: artifact exceeds the size limit")
+
 // ArtifactIntegrityError reports how a downloaded artifact disagreed with its
 // metadata. Field is "checksum" or "filesize".
 type ArtifactIntegrityError struct {
@@ -61,9 +65,15 @@ var downloadIdleTimeout = DefaultTimeout
 // idle one (DefaultTimeout without a byte); bound the whole call with ctx. A
 // client supplied through WithHTTPClient keeps its own Timeout.
 func (c *Client) DownloadArtifactTo(ctx context.Context, artifactID string, w io.Writer, opts DownloadArtifactOptions) (*Artifact, error) {
+	if opts.MaxBytes < 0 {
+		return nil, fmt.Errorf("tamga: DownloadArtifactOptions.MaxBytes must not be negative")
+	}
 	artifact, err := c.GetArtifact(ctx, artifactID)
 	if err != nil {
 		return nil, err
+	}
+	if size := artifact.Attributes.Filesize; opts.MaxBytes > 0 && size != nil && *size > opts.MaxBytes {
+		return nil, fmt.Errorf("%w: %d bytes published, limit %d", ErrArtifactTooLarge, *size, opts.MaxBytes)
 	}
 	expected, err := parseArtifactChecksum(artifact.Attributes.Checksum)
 	if err != nil {
@@ -73,7 +83,7 @@ func (c *Client) DownloadArtifactTo(ctx context.Context, artifactID string, w io
 	if err != nil {
 		return nil, err
 	}
-	if err := c.verifiedCopy(ctx, w, rawURL, artifactID, artifact.Attributes.Filesize, expected); err != nil {
+	if err := c.verifiedCopy(ctx, w, rawURL, artifactID, artifact.Attributes.Filesize, opts.MaxBytes, expected); err != nil {
 		return nil, err
 	}
 	return artifact, nil
@@ -139,7 +149,7 @@ func parseArtifactChecksum(checksum *string) (artifactChecksum, error) {
 	return artifactChecksum{}, fmt.Errorf("%w: unrecognized checksum format", ErrArtifactNotVerifiable)
 }
 
-func (c *Client) verifiedCopy(ctx context.Context, w io.Writer, rawURL, artifactID string, size *int64, want artifactChecksum) error {
+func (c *Client) verifiedCopy(ctx context.Context, w io.Writer, rawURL, artifactID string, size *int64, maxBytes int64, want artifactChecksum) error {
 	hc := c.httpClient
 	if hc == c.builtinHTTP {
 		unbounded := *hc
@@ -166,10 +176,20 @@ func (c *Client) verifiedCopy(ctx context.Context, w io.Writer, rawURL, artifact
 		// One byte past the announced size is enough to know it is too long.
 		src = io.LimitReader(src, *size+1)
 	}
+	if maxBytes > 0 && size == nil {
+		src = io.LimitReader(src, maxBytes)
+	}
 	sum := want.newHash()
 	n, err := io.Copy(io.MultiWriter(w, sum), src)
 	if err != nil {
 		return downloadFailure(ctx, fmt.Errorf("tamga: download artifact: %w", err))
+	}
+	if maxBytes > 0 && size == nil && n == maxBytes {
+		// The limit was reached; one more byte tells a fitting file from a longer one.
+		var extra [1]byte
+		if m, _ := io.ReadFull(body, extra[:]); m > 0 {
+			return fmt.Errorf("%w: more than %d bytes", ErrArtifactTooLarge, maxBytes)
+		}
 	}
 	if size != nil && n != *size {
 		return &ArtifactIntegrityError{ArtifactID: artifactID, Field: "filesize", Want: strconv.FormatInt(*size, 10), Got: strconv.FormatInt(n, 10)}
