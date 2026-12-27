@@ -573,8 +573,13 @@ param, but the SDK sends only the transport you configure).
 | Basic — email/password | `Authorization: Basic base64(email:password)` | `WithAuth(tamga.NewBasicAuthEmailPassword(email, password))` |
 | Basic — token | `Authorization: Basic base64(token:)` (empty password) | `WithAuth(tamga.NewBasicAuthToken(token))` |
 | Basic — license key | `Authorization: Basic base64(license:<key>)` | `WithAuth(tamga.NewBasicAuthLicenseKey(key))` |
-| Session cookie | `Cookie: Tamga-Session=<uuid>` | `WithAuth(tamga.SessionCookieAuth{SessionID: id})` — browser/portal only, not relevant to most Go consumers |
+| Session cookie | `Cookie: Tamga-Session=<uuid>` plus `Origin` | `WithAuth(tamga.SessionCookieAuth{SessionID: id})` — browser/portal only, not relevant to most Go consumers |
 | Query parameter | `?token=<token>` | `WithAuth(tamga.QueryParamAuth{Token: token})` |
+
+The session cookie also carries `Origin`, because the server treats a cookie without a matching
+`Origin` as no credential at all. The default is `https://app.tamga.sh`; set
+`WithPortalOrigin` to your server's `TAMGA_PORTAL_ORIGIN` (byte for byte, no trailing slash). No
+other transport sends `Origin`.
 
 Every request also carries `Tamga-Version` (`DefaultAPIVersion`, overridable with
 `WithAPIVersion`) and, if set, `Tamga-OTP` via `WithOTP`. Requests are bounded by
@@ -1242,7 +1247,7 @@ Every claim below is implemented at the cited location.
   ```
 - **`QuickValidate` does not always record the validation.** The server skips the
   `last_validated_at` write whenever the request carries an `Origin` header, and the response is
-  byte-identical either way. This SDK never sets `Origin`, but a proxy or service mesh can — and
+  byte-identical either way. Only the session-cookie transport sets `Origin` in this SDK, but a proxy or service mesh can also add one — and
   a license whose `last_validated_at` stays NULL reports `INACTIVE` and keeps firing
   check-in-overdue webhooks. Use `ValidateByID` when the write must be guaranteed.
 - **Machine `Memory` and `Disk` are MEGABYTES, not bytes** — on both `MachineAttributes` and

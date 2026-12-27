@@ -37,6 +37,7 @@ type Client struct {
 	apiVersion   string
 	otp          string
 	productID    string
+	portalOrigin string
 	maxRetries   int
 	entCacheOnce sync.Once
 }
@@ -106,6 +107,21 @@ func WithAPIVersion(version string) Option {
 // for accounts with 2FA enabled on the credential's bearer.
 func WithOTP(code string) Option {
 	return func(c *Client) { c.otp = code }
+}
+
+// DefaultPortalOrigin is the Origin sent with a SessionCookieAuth credential
+// when WithPortalOrigin names none: the server's own TAMGA_PORTAL_ORIGIN
+// default.
+const DefaultPortalOrigin = "https://app.tamga.sh"
+
+// WithPortalOrigin sets the Origin header sent with a session-cookie
+// credential. The server treats a cookie whose Origin is not exactly its
+// TAMGA_PORTAL_ORIGIN as no credential at all, so this must match it byte for
+// byte: scheme, host and port, with no trailing slash. It has no effect on any
+// other auth transport, which never sends Origin. An empty value keeps
+// DefaultPortalOrigin.
+func WithPortalOrigin(origin string) Option {
+	return func(c *Client) { c.portalOrigin = origin }
 }
 
 // WithProductID pins the client to one product. Every scoped validation
@@ -244,6 +260,9 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 		return nil, fmt.Errorf("tamga: build request: %w", err)
 	}
 	c.auth.Apply(req)
+	if origin := c.originFor(c.auth); origin != "" {
+		req.Header.Set("Origin", origin)
+	}
 	req.Header.Set("Tamga-Version", sanitizeVersion(c.apiVersion))
 	if c.otp != "" {
 		req.Header.Set("Tamga-OTP", c.otp)
@@ -253,6 +272,24 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 		req.Header.Set("Content-Type", contentTypeJSONAPI)
 	}
 	return req, nil
+}
+
+// originFor returns the Origin a request carrying auth needs, or "" for none.
+//
+// Only the session cookie gets one. The server downgrades a cookie whose Origin
+// does not match its portal_origin to unauthenticated, while any Origin at all
+// makes GET quick-validate skip its last_validated_at write, so sending it with
+// another transport would be a regression.
+func (c *Client) originFor(auth AuthTransport) string {
+	switch auth.(type) {
+	case SessionCookieAuth, *SessionCookieAuth:
+		if c.portalOrigin != "" {
+			return c.portalOrigin
+		}
+		return DefaultPortalOrigin
+	default:
+		return ""
+	}
 }
 
 // do sends req and returns the raw *http.Response for the caller to

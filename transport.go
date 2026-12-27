@@ -123,10 +123,10 @@ func (a LicenseKeyAuth) String() string { return "tamga.LicenseKeyAuth{Key: ***}
 // GoString implements fmt.GoStringer without exposing the credential.
 func (a LicenseKeyAuth) GoString() string { return a.String() }
 
-// SessionCookieAuth sends Cookie: Tamga-Session=<uuid>. Implemented for
-// completeness only: this transport is browser/portal-only, requires a
-// matching Origin header the server checks against, and is not relevant to
-// a non-browser SDK consumer — most callers should use LicenseKeyAuth,
+// SessionCookieAuth sends Cookie: Tamga-Session=<uuid>. The server accepts it
+// only together with a matching Origin header, which the Client adds for this
+// transport (see WithPortalOrigin and DefaultPortalOrigin). It is browser and
+// portal oriented and is not relevant to a non-browser SDK consumer — most callers should use LicenseKeyAuth,
 // BearerAuth, or BasicAuth instead.
 type SessionCookieAuth struct {
 	SessionID string

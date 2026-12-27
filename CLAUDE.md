@@ -319,7 +319,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   links to reveal the truncation. `ListComponents`/`ListEntitlements` send an explicit
   `limit=100` (`serverMaxPageLimit`) when `ListOptions.Limit` is unset.
 - **`QuickValidate` skips its `last_validated_at` write when the request carries `Origin`**, and
-  the response is identical either way. This SDK never sets `Origin`, but a proxy can; if the
+  the response is identical either way. This SDK sets `Origin` only with the session-cookie transport (`client.go::originFor`), but a proxy can; if the
   write must be guaranteed, use `ValidateByID`, whose POST route has no `Origin` branch.
 - **Policy `overage_strategy`/`heartbeat_resurrection_strategy` defaults are not real enum
   values.** Freshly created policies default to `"DENY_ACCESS"` / `"NO_RESURRECTION"` — neither
