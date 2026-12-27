@@ -62,12 +62,10 @@ func (s HeartbeatSequence) OK() bool {
 var ErrHeartbeatSequenceNotSaved = errors.New("tamga: heartbeat sequence was not saved")
 
 // bootNonce identifies this process run to the server. It lives in memory only.
-var bootNonce = sync.OnceValues(func() (string, error) {
+var bootNonce = sync.OnceValue(func() string {
 	var b [24]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("tamga: generate boot nonce: %w", err)
-	}
-	return base64.RawURLEncoding.EncodeToString(b[:]), nil
+	_, _ = rand.Read(b[:]) // crypto/rand.Read never returns an error
+	return base64.RawURLEncoding.EncodeToString(b[:])
 })
 
 // PingHeartbeatWithSequence is PingHeartbeat that also presents the stored
@@ -89,15 +87,11 @@ func (c *Client) PingHeartbeatWithSequence(ctx context.Context, machineID string
 		return nil, nil, ctx.Err()
 	}
 
-	boot, err := bootNonce()
-	if err != nil {
-		return nil, nil, err
-	}
 	previous, err := identity.sequenceFor(machineID)
 	if err != nil {
 		return nil, nil, err
 	}
-	body := map[string]any{"meta": map[string]any{"sequence": previous, "boot": boot}}
+	body := map[string]any{"meta": map[string]any{"sequence": previous, "boot": bootNonce()}}
 	machine, sequence, err := decodeJSONAPIWithMeta[Machine, *HeartbeatSequence](ctx, c, "POST",
 		fmt.Sprintf("/machines/%s/actions/ping-heartbeat", escapePathSegment(machineID)), body)
 	if err != nil {
