@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,11 +21,11 @@ import (
 type artifactServer struct {
 	checksum any // string or nil
 	filesize any // int or nil
-	body     []byte
-	stall    bool
-	storage  int // requests that reached storage
 	auth     string
 	encoding string
+	body     []byte
+	storage  int // requests that reached storage
+	stall    bool
 }
 
 func (s *artifactServer) start(t *testing.T) *Client {
@@ -41,9 +42,9 @@ func (s *artifactServer) start(t *testing.T) *Client {
 			if v, ok := s.filesize.(int); ok {
 				filesize = fmt.Sprint(v)
 			}
-			fmt.Fprintf(w, `{"data":{"id":"art-1","type":"artifacts","attributes":{"filename":"a.bin","checksum":%s,"filesize":%s}}}`, checksum, filesize)
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"art-1","type":"artifacts","attributes":{"filename":"a.bin","checksum":%s,"filesize":%s}}}`, checksum, filesize)
 		case "/v1/accounts/acct-123/artifacts/art-1/actions/download":
-			fmt.Fprintf(w, `{"data":{"id":"art-1","type":"artifacts","attributes":{"redirectUrl":%q}}}`, base+"/storage/a.bin")
+			_, _ = fmt.Fprintf(w, `{"data":{"id":"art-1","type":"artifacts","attributes":{"redirectUrl":%q}}}`, base+"/storage/a.bin")
 		case "/storage/a.bin":
 			s.storage++
 			s.auth = r.Header.Get("Authorization")
@@ -101,7 +102,7 @@ func TestDownloadArtifactFile_VerifiesEveryEncoding(t *testing.T) {
 			if _, err := c.DownloadArtifactFile(context.Background(), "art-1", path, DownloadArtifactOptions{}); err != nil {
 				t.Fatalf("DownloadArtifactFile() error = %v", err)
 			}
-			got, err := os.ReadFile(path)
+			got, err := fs.ReadFile(os.DirFS(dir), "a.bin")
 			if err != nil || !bytes.Equal(got, payload) {
 				t.Fatalf("file = %q, %v", got, err)
 			}
@@ -143,7 +144,7 @@ func TestDownloadArtifactFile_MismatchRemovesPartialAndKeepsOldFile(t *testing.T
 			if !errors.Is(err, ErrArtifactIntegrity) || !errors.As(err, &integrity) || integrity.Field != tt.field {
 				t.Fatalf("error = %v, want %s integrity error", err, tt.field)
 			}
-			if got, _ := os.ReadFile(path); string(got) != "previous" {
+			if got, _ := fs.ReadFile(os.DirFS(dir), "a.bin"); string(got) != "previous" {
 				t.Fatalf("destination = %q, want it untouched", got)
 			}
 			assertDirEntries(t, dir, "a.bin")

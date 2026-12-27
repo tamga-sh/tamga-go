@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,8 +64,8 @@ func TestNewInstallationStateBackend_OwnFileBesideOfflineState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := offline.Store([]byte("offline")); err != nil {
-		t.Fatal(err)
+	if serr := offline.Store([]byte("offline")); serr != nil {
+		t.Fatal(serr)
 	}
 	backend, err := NewInstallationStateBackend(dir)
 	if err != nil {
@@ -78,7 +79,7 @@ func TestNewInstallationStateBackend_OwnFileBesideOfflineState(t *testing.T) {
 	if err != nil || again.ID() != first.ID() {
 		t.Fatalf("reload = %v, %v", again, err)
 	}
-	if got, _ := os.ReadFile(filepath.Join(dir, offlineStateFileName)); string(got) != "offline" {
+	if got, _ := fs.ReadFile(os.DirFS(dir), offlineStateFileName); string(got) != "offline" {
 		t.Fatalf("offline record = %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(dir, installationStateFileName)); err != nil {
@@ -228,8 +229,8 @@ func TestPingHeartbeatWithSequence_ReplyWithoutSequenceKeepsStored(t *testing.T)
 		t.Fatal(err)
 	}
 	for range 2 {
-		if _, _, err := c.PingHeartbeatWithSequence(context.Background(), "m1", identity); err != nil {
-			t.Fatal(err)
+		if _, _, perr := c.PingHeartbeatWithSequence(context.Background(), "m1", identity); perr != nil {
+			t.Fatal(perr)
 		}
 	}
 	stored, err := identity.sequenceFor("m1")
@@ -299,7 +300,7 @@ func TestMachineAttributes_DecodesCloneFields(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"clone_status":"CONFIRMED","clone_detected_at":"2026-01-01T00:00:00Z","sequence_duplicate_count":3,"fingerprint_strength":"INSTALLATION"}`), &a); err != nil {
 		t.Fatal(err)
 	}
-	if a.CloneStatus != CloneConfirmed || a.SequenceDuplicateCount != 3 || a.CloneDetectedAt == nil || a.FingerprintStrength != FingerprintStrengthInstallation {
+	if a.CloneStatus != CloneConfirmed || a.SequenceDuplicateCount == nil || *a.SequenceDuplicateCount != 3 || a.CloneDetectedAt == nil || a.FingerprintStrength != FingerprintStrengthInstallation {
 		t.Fatalf("%+v", a)
 	}
 }

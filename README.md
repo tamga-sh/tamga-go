@@ -564,8 +564,8 @@ Without the scheduler, call `PingHeartbeatWithSequence`. A status other than `EN
 information, never a reason to stop pinging; `MachineAttributes.CloneStatus` carries the server's
 verdict, and a policy with `clone_response: RESTRICT` answers validation with `CLONE_DETECTED`
 after its grace period. `ErrHeartbeatSequenceNotSaved` means the ping worked but the value was not
-stored; the next ping recovers. The value kept in memory is a random per-process boot nonce, which
-is never stored. Without `WithHeartbeatSequence` the heartbeat is unchanged.
+stored; the next ping recovers. Each process also sends a random boot nonce that lives in memory
+only. Without `WithHeartbeatSequence` the heartbeat is unchanged.
 
 ### Replicas and stateless workloads
 

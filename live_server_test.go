@@ -39,8 +39,8 @@ func TestLiveServer_ActivateHeartbeatDeactivate(t *testing.T) {
 		t.Fatalf("ActivateMachineWith() error = %v (meta %+v)", err, meta)
 	}
 	defer func() {
-		if err := client.DeleteMachine(ctx, machine.ID); err != nil {
-			t.Errorf("DeleteMachine() error = %v", err)
+		if derr := client.DeleteMachine(ctx, machine.ID); derr != nil {
+			t.Errorf("DeleteMachine() error = %v", derr)
 		}
 	}()
 	if machine.Attributes.FingerprintStrength != tamga.FingerprintStrengthInstallation {

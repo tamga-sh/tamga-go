@@ -11,8 +11,8 @@ func TestSessionCookieAuth_SendsPortalOrigin(t *testing.T) {
 	pointerCookie := &SessionCookieAuth{SessionID: "sess-1"}
 	tests := []struct {
 		name string
-		opts []Option
 		want string
+		opts []Option
 	}{
 		{name: "default origin", opts: []Option{WithAuth(SessionCookieAuth{SessionID: "sess-1"})}, want: DefaultPortalOrigin},
 		{name: "pointer credential", opts: []Option{WithAuth(pointerCookie)}, want: DefaultPortalOrigin},

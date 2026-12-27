@@ -93,8 +93,8 @@ type MachineAttributes struct {
 	CloneStatus     CloneStatus `json:"clone_status"`
 	CloneDetectedAt *string     `json:"clone_detected_at"`
 	// SequenceDuplicateCount counts heartbeats that presented the previous
-	// sequence value again.
-	SequenceDuplicateCount int64           `json:"sequence_duplicate_count"`
+	// sequence value again; nil when the server does not report it.
+	SequenceDuplicateCount *int64          `json:"sequence_duplicate_count"`
 	Fingerprint            string          `json:"fingerprint"`
 	HeartbeatStatus        HeartbeatStatus `json:"heartbeat_status"`
 	Created                string          `json:"created"`
