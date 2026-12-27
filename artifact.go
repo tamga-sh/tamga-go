@@ -247,10 +247,9 @@ func (c *Client) ArtifactDownloadURL(ctx context.Context, artifactID string, opt
 // Authorization header, no Tamga-Version, no Tamga-OTP, no User-Agent from
 // this package. The caller owns the returned stream and must Close it.
 //
-// Verify what comes back. Nothing in this path authenticates the bytes:
-// pair it with GetArtifact and check the stream against
-// ArtifactAttributes.Checksum (and Signature, where the product publishes
-// one) before executing or installing anything.
+// Verify what comes back. Nothing in this path authenticates the bytes: use
+// DownloadArtifactFile or DownloadArtifactTo, which check them against the
+// artifact's checksum and size, unless the application verifies them itself.
 //
 // The storage fetch reuses the *http.Client this Client was built with, so
 // proxy, TLS and timeout configuration still apply. If that client was
@@ -268,6 +267,12 @@ func (c *Client) DownloadArtifact(ctx context.Context, artifactID string, opts D
 	if err != nil {
 		return nil, err
 	}
+	return fetchFromStorage(ctx, c.httpClient, rawURL, nil)
+}
+
+// fetchFromStorage GETs a presigned URL with no credential attached. header is
+// added as given; the caller owns the returned stream.
+func fetchFromStorage(ctx context.Context, hc *http.Client, rawURL string, header http.Header) (io.ReadCloser, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("tamga: parse artifact download URL: %w", err)
@@ -279,7 +284,10 @@ func (c *Client) DownloadArtifact(ctx context.Context, artifactID string, opts D
 	if err != nil {
 		return nil, fmt.Errorf("tamga: build request: %w", err)
 	}
-	resp, err := c.httpClient.Do(req)
+	for name, values := range header {
+		req.Header[name] = values
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("tamga: request failed: %w", redactURLError(err))
 	}

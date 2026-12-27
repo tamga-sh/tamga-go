@@ -27,8 +27,11 @@ const defaultBaseURL = "https://api.tamga.sh"
 // Client is the Tamga API client. Every public method takes
 // context.Context as its first argument. Construct with New.
 type Client struct {
-	auth         AuthTransport
-	httpClient   *http.Client
+	auth       AuthTransport
+	httpClient *http.Client
+	// builtinHTTP is the client New created, to tell it apart from one the
+	// caller supplied with WithHTTPClient.
+	builtinHTTP  *http.Client
 	entCache     *entitlementCache
 	signing      *responseSigning
 	nonceSource  func() string
@@ -194,6 +197,7 @@ func New(accountID string, opts ...Option) (*Client, error) {
 		apiVersion: DefaultAPIVersion,
 		maxRetries: DefaultMaxRetries,
 	}
+	c.builtinHTTP = c.httpClient
 	for _, opt := range opts {
 		opt(c)
 	}

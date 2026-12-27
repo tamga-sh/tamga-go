@@ -546,8 +546,24 @@ routes the request through a redirect-suppressing copy of the configured HTTP cl
 server or proxy that redirects anyway cannot cause one to be followed. `DownloadArtifact` then
 fetches the returned URL with no credentials at all.
 
-Nothing in that path authenticates the bytes. Verify the download against
-`ArtifactAttributes.Checksum` before installing or executing anything.
+Nothing in that path authenticates the bytes, so use the verifying helpers to install anything:
+
+```go
+// Temporary file next to the destination; it replaces the destination only after
+// the checksum and size match, and is removed on any failure.
+artifact, err := client.DownloadArtifactFile(ctx, artifactID, "update.bin", tamga.DownloadArtifactOptions{})
+if errors.Is(err, tamga.ErrArtifactIntegrity) {
+    // wrong bytes: never install them
+}
+```
+
+`DownloadArtifactTo` streams into an `io.Writer` instead; the bytes arrive before they can be
+verified, so discard them on any error. Both check SHA-256, SHA-384 or SHA-512 (hex or base64)
+and `filesize`, and return `ErrArtifactNotVerifiable` without downloading when the artifact has no
+usable checksum. With the SDK's own HTTP client the transfer is bounded by an idle timeout and your
+`ctx`, not by `DefaultTimeout`; `DownloadArtifact` still is. The checksum comes from the API over
+TLS, so this detects corruption and a tampered storage object, not a compromised API; check
+`ArtifactAttributes.Signature` with your own key for that.
 
 A `403` from the download action is **not** necessarily an auth misconfiguration: the handler
 enforces the owning release's read gate as well as the `artifact.download` permission, so a
