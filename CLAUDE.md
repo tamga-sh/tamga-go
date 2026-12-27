@@ -34,7 +34,7 @@ tamga-go/
 ├── machine.go                  # Machine/Component/Process CRUD + heartbeats
 ├── machine_read.go             # Machine get/list/update, fingerprint lookup, re-activation
 ├── process_read.go             # Machine process listing, process delete, scheduler disposal
-├── validation.go               # ValidationCode string enum (24 values)
+├── validation.go               # ValidationCode string enum (25 values)
 ├── entitlement.go              # Entitlement resource, HasEntitlement + cache
 ├── policy.go                   # LicenseScheme/OverageStrategy/heartbeat enums
 ├── policy_read.go              # Policy/license reads + policy-derived heartbeat window
@@ -272,7 +272,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   caveat lives in `TestPolicyHeartbeatInterval_LossesTolerablePerWindow`'s comment: if the server
   ever compares sub-second, every row there loses one from its count and window `1` becomes a
   genuine boundary case.
-- **Model all 24 `ValidationCode` values, but only 16 are reachable today** (`validation.go`
+- **Model every `ValidationCode` value (25, `CLONE_DETECTED` included), not only the reachable ones** (`validation.go`
   already encodes this — see its doc comment for the exact split). Do not write example code or
   documentation implying `BANNED`, `HEARTBEAT_DEAD`, or the other ⛔ values can come back from a
   live call — they can't, yet. `ENTITLEMENTS_MISSING` and `FINGERPRINT_SCOPE_MISMATCH` are no
