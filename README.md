@@ -574,7 +574,8 @@ other than the one that advanced the sequence. The first conflict makes
 period; sustained conflicts make it `CONFIRMED`. What happens then is the policy's choice:
 `CLONE_DETECTED` is answered only by a validation scoped to the machine's fingerprint, under a
 policy with `clone_response: RESTRICT`. A license key cannot delete a `CONFIRMED` machine: the
-server answers `409 CLONE_STATUS_LOCKED`, so releasing that seat takes a vendor credential.
+server answers `409 CLONE_STATUS_LOCKED`, so releasing that seat takes a vendor credential. The
+dead-heartbeat cull does not remove a `CONFIRMED` machine either.
 
 ### Replicas and stateless workloads
 

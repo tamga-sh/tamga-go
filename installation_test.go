@@ -1,6 +1,7 @@
 package tamga
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -324,5 +325,34 @@ func TestPingHeartbeatWithSequence_WaitingHonoursContext(t *testing.T) {
 
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}
+
+func TestInstallationIdentity_RefusesAnotherInstallationsRecord(t *testing.T) {
+	state := &MemoryStateBackend{}
+	identity, err := NewInstallationIdentity(state)
+	if err != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", err)
+	}
+	other := &MemoryStateBackend{}
+	if _, otherErr := NewInstallationIdentity(other); otherErr != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", otherErr)
+	}
+	foreign, _, err := other.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if err := state.Store(foreign); err != nil {
+		t.Fatalf("Store() error = %v", err)
+	}
+
+	_, readErr := identity.sequenceFor("mach-1")
+	saveErr := identity.saveSequence("mach-1", "seq-1")
+
+	if !errors.Is(readErr, ErrInstallationState) || !errors.Is(saveErr, ErrInstallationState) {
+		t.Fatalf("errors = %v, %v, want ErrInstallationState", readErr, saveErr)
+	}
+	if after, _, _ := state.Load(); !bytes.Equal(after, foreign) {
+		t.Fatal("the other installation's record was overwritten")
 	}
 }

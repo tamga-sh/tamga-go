@@ -158,6 +158,11 @@ func (i *InstallationIdentity) read() (installationRecord, bool, error) {
 		!isCanonicalUUID(record.InstallationID) {
 		return installationRecord{}, false, ErrInstallationState
 	}
+	// Another installation's record is not this one's to read or replace. The
+	// id is empty only while NewInstallationIdentity is loading it.
+	if i.id != "" && record.InstallationID != i.id {
+		return installationRecord{}, false, ErrInstallationState
+	}
 	return record, true, nil
 }
 
