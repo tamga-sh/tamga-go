@@ -14,7 +14,7 @@ func TestSessionCookieAuth_SendsPortalOrigin(t *testing.T) {
 		want string
 		opts []Option
 	}{
-		{name: "default origin", opts: []Option{WithAuth(SessionCookieAuth{SessionID: "sess-1"})}, want: DefaultPortalOrigin},
+		{name: "default origin", opts: []Option{WithAuth(SessionCookieAuth{SessionID: "sess-1"})}, want: "https://console.tamga.sh"},
 		{name: "pointer credential", opts: []Option{WithAuth(pointerCookie)}, want: DefaultPortalOrigin},
 		{name: "configured origin", opts: []Option{WithAuth(SessionCookieAuth{SessionID: "sess-1"}), WithPortalOrigin("https://portal.example.com")}, want: "https://portal.example.com"},
 		{name: "license key sends none", opts: []Option{WithLicenseKey("lic-1")}},

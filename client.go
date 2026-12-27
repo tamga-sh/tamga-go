@@ -114,13 +114,13 @@ func WithOTP(code string) Option {
 }
 
 // DefaultPortalOrigin is the Origin sent with a SessionCookieAuth credential
-// when WithPortalOrigin names none: the server's own TAMGA_PORTAL_ORIGIN
+// when WithPortalOrigin names none: the server's own TAMGA_CONSOLE_ORIGIN
 // default.
-const DefaultPortalOrigin = "https://app.tamga.sh"
+const DefaultPortalOrigin = "https://console.tamga.sh"
 
 // WithPortalOrigin sets the Origin header sent with a session-cookie
 // credential. The server treats a cookie whose Origin is not exactly its
-// TAMGA_PORTAL_ORIGIN as no credential at all, so this must match it byte for
+// TAMGA_CONSOLE_ORIGIN as no credential at all, so this must match it byte for
 // byte: scheme, host and port, with no trailing slash. It has no effect on any
 // other auth transport, which never sends Origin. An empty value keeps
 // DefaultPortalOrigin.
@@ -298,7 +298,7 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 // originFor returns the Origin a request carrying auth needs, or "" for none.
 //
 // Only the session cookie gets one. The server downgrades a cookie whose Origin
-// does not match its portal_origin to unauthenticated, while any Origin at all
+// does not match its console_origin to unauthenticated, while any Origin at all
 // makes GET quick-validate skip its last_validated_at write, so sending it with
 // another transport would be a regression.
 func (c *Client) originFor(auth AuthTransport) string {
