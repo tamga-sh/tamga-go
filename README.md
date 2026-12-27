@@ -582,7 +582,10 @@ The session cookie also carries `Origin`, because the server treats a cookie wit
 other transport sends `Origin`.
 
 Every request also carries `Tamga-Version` (`DefaultAPIVersion`, overridable with
-`WithAPIVersion`) and, if set, `Tamga-OTP` via `WithOTP`. Requests are bounded by
+`WithAPIVersion`) and, if set, `Tamga-OTP` via `WithOTP` and `Tamga-Environment` via
+`WithEnvironment("<id-or-code>")` (environments are an Enterprise Edition feature; a server without
+it answers `402 EE_REQUIRED`). The response's `ResponseInfo.TamgaEnvironment` echoes the code the
+request resolved to. Requests are bounded by
 `DefaultTimeout` (45s) unless you supply your own `*http.Client` via `WithHTTPClient`.
 
 > **License-key auth is off by default server-side.** The license's policy must set

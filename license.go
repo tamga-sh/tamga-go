@@ -290,8 +290,8 @@ func (c *Client) ValidateByID(ctx context.Context, licenseID string, opts *Valid
 // ⚠️ This call normally writes last_validated_at as a side effect, but
 // the server SKIPS that write whenever the request carries an Origin
 // header — and the response is byte-identical either way, so the caller
-// cannot tell which happened. This SDK never sets Origin itself, but a
-// proxy, service mesh, or middleware in front of the call can add one,
+// cannot tell which happened. This SDK sets Origin only for SessionCookieAuth,
+// but a proxy, service mesh, or middleware in front of the call can add one,
 // and then quick-validate silently stops recording anything.
 //
 // That silence has teeth: a license with no machines and a NULL

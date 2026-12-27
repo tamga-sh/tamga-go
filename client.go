@@ -38,6 +38,7 @@ type Client struct {
 	otp          string
 	productID    string
 	portalOrigin string
+	environment  string
 	maxRetries   int
 	entCacheOnce sync.Once
 }
@@ -122,6 +123,19 @@ const DefaultPortalOrigin = "https://app.tamga.sh"
 // DefaultPortalOrigin.
 func WithPortalOrigin(origin string) Option {
 	return func(c *Client) { c.portalOrigin = origin }
+}
+
+// WithEnvironment selects the environment (an EE feature) every request
+// operates in, by sending Tamga-Environment with the environment's id or code.
+// An empty value sends nothing, which is the default.
+//
+// A server without the Enterprise Edition answers 402 EE_REQUIRED rather than
+// ignoring the header, and an unknown environment is 400 ENVIRONMENT_INVALID. A
+// license key already inherits its license's environment; a bearer token bound
+// to one must name it here. Health is not sent with it, and neither is the
+// credential-free fetch of an artifact from storage.
+func WithEnvironment(idOrCode string) Option {
+	return func(c *Client) { c.environment = idOrCode }
 }
 
 // WithProductID pins the client to one product. Every scoped validation
@@ -268,6 +282,9 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 		req.Header.Set("Tamga-OTP", c.otp)
 	}
 	req.Header.Set("User-Agent", userAgent)
+	if c.environment != "" {
+		req.Header.Set("Tamga-Environment", c.environment)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", contentTypeJSONAPI)
 	}

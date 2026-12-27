@@ -392,8 +392,9 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
 - **Redirects and body size.** Every API response is size-capped (`http_hardening.go`) and API
   calls refuse redirects to another host or from https to http; the artifact download path keeps
   its own `noRedirectClient`/credential-free fetch.
-- **Do not implement a `Tamga-Environment` request header.** Planned EE feature; no server code
-  path reads it yet.
+- **`Tamga-Environment` is implemented** (`client.go::WithEnvironment`, EE on the server). It is
+  sent on every authenticated API request, never on `Health` (which stays credential-free) and
+  never on the presigned storage fetch.
 
 ## Critical Dependency Notes
 
