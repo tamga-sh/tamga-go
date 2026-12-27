@@ -24,10 +24,10 @@ const (
 	// normally because a reply was lost.
 	SequenceDuplicate SequenceStatus = "DUPLICATE"
 	// SequenceRegressed: an older value was presented (a restored backup or a
-	// copy); the machine is at least SUSPECTED of being cloned.
+	// copy). From another process than the one that advanced the sequence it is
+	// a conflict, which is what raises a clone suspicion.
 	SequenceRegressed SequenceStatus = "REGRESSED"
-	// SequenceUnknown: a value never issued for this machine; at least
-	// SUSPECTED.
+	// SequenceUnknown: a value never issued for this machine.
 	SequenceUnknown SequenceStatus = "UNKNOWN"
 	// SequenceReset: no value was presented although the machine has one, for
 	// instance after the storage was lost.
@@ -82,8 +82,12 @@ func (c *Client) PingHeartbeatWithSequence(ctx context.Context, machineID string
 		machine, err := c.PingHeartbeat(ctx, machineID)
 		return machine, nil, err
 	}
-	identity.mu.Lock()
-	defer identity.mu.Unlock()
+	select {
+	case identity.turn <- struct{}{}:
+		defer func() { <-identity.turn }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
 
 	boot, err := bootNonce()
 	if err != nil {

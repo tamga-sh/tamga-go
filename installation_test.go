@@ -306,3 +306,23 @@ func TestMachineAttributes_DecodesCloneFields(t *testing.T) {
 }
 
 var _ FingerprintInput = (*InstallationIdentity)(nil)
+
+func TestPingHeartbeatWithSequence_WaitingHonoursContext(t *testing.T) {
+	identity, err := NewInstallationIdentity(&MemoryStateBackend{})
+	if err != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", err)
+	}
+	identity.turn <- struct{}{} // another heartbeat is in flight
+	c, err := New("acct-123", WithLicenseKey("lic-abc"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err = c.PingHeartbeatWithSequence(ctx, "mach-1", identity)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 )
 
 const (
@@ -34,16 +33,17 @@ var ErrInstallationState = errors.New("tamga: invalid installation record")
 // tell the copy from the original.
 //
 // It implements FingerprintInput, so it works with WithFingerprint,
-// ActivateMachineWith and OfflineConfig. A replica that shares the storage
-// shares the identity; give every replica its own storage, or lease the seat
-// (activate on start, delete on stop). One process at a time should send the
-// sequenced heartbeat for one identity: two processes look like clones.
+// ActivateMachineWith and OfflineConfig. Goroutines of one process are
+// serialised. The SDK does not hold the storage lock across a heartbeat, so
+// processes that share the storage must run PingHeartbeatWithSequence under a
+// cross-process lock of their own. Copies of the record are what clone
+// detection reports.
 type InstallationIdentity struct {
 	state StateBackend
-	id    string
-	// mu serialises sequenced heartbeats, so two goroutines never present the
-	// same value and make one look stale.
-	mu sync.Mutex
+	// turn serialises sequenced heartbeats, so two goroutines never present the
+	// same value and make one look stale. A channel so that waiting honours ctx.
+	turn chan struct{}
+	id   string
 }
 
 type installationRecord struct {
@@ -77,7 +77,7 @@ func NewInstallationIdentity(state StateBackend) (*InstallationIdentity, error) 
 	if state == nil {
 		return nil, fmt.Errorf("tamga: installation identity needs a StateBackend")
 	}
-	identity := &InstallationIdentity{state: state}
+	identity := &InstallationIdentity{state: state, turn: make(chan struct{}, 1)}
 	err := identity.locked(func() error {
 		record, found, err := identity.read()
 		if err != nil {
