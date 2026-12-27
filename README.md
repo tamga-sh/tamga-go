@@ -303,6 +303,9 @@ term. If you want a bounded offline window, request a `ttl` at checkout and veri
 | `DownloadArtifact(id, opts)` | — | The URL above, fetched from storage with **no** credentials attached. |
 | `CanonicalFingerprint(components...)` | — | Pure function. Canonicalises caller-chosen components into a stable fingerprint. |
 | `Health()` | `GET /v1/health` | Sent with **no credential** and no account prefix; flat body, not JSON:API. |
+| `PingHeartbeatWithSequence(id, identity)` | `POST /machines/{id}/actions/ping-heartbeat` | Clone detection; see [Licensing in containers](#licensing-in-containers). |
+| `NewInstallationIdentity(state)` | — | Persistent random identity usable as a fingerprint. |
+| `DownloadArtifactFile(id, path, opts)` / `DownloadArtifactTo(id, w, opts)` | — | Checksum- and size-verified download. |
 
 Re-activating a machine that is already registered is a `409 FINGERPRINT_TAKEN` from
 `ActivateMachine`, because the server checks uniqueness before its quota limits so that a
@@ -520,6 +523,58 @@ policy's weakest accepted level is `PolicyAttributes.FingerprintMinStrength` (`n
 minimum). Machines created before the server tracked this, and every response from an older
 server, read as `FingerprintStrengthUnreported` with no scheme and no source. A signed `.machine`
 file carries the same four attributes when the server that issued it knew them.
+
+## Licensing in containers
+
+A container, a cloned virtual machine template or a serverless worker has no hardware worth
+fingerprinting. `InstallationIdentity` generates a random id once, keeps it in storage you choose,
+and derives the machine fingerprint from it (rated `INSTALLATION` by the server):
+
+```go
+state, err := tamga.NewInstallationStateBackend("/var/lib/myapp/license") // a persistent volume
+identity, err := tamga.NewInstallationIdentity(state)
+
+machine, meta, err := client.ActivateMachineWith(ctx, identity, tamga.CreateMachineOptions{
+    LicenseID: licenseID,
+}, nil)
+```
+
+`state` is any `StateBackend` (the interface the offline activator uses), so a database row or a
+secret store works too. A record that is not an installation record is refused with
+`ErrInstallationState` and never overwritten, so do not share one `NewFileStateBackend` with the
+offline activator; `NewInstallationStateBackend` uses its own file name.
+
+### Heartbeat sequence
+
+Give the scheduler the identity and each heartbeat presents the value the server issued last time,
+and stores the next one before the call returns. Two copies of the same data diverge on their first
+heartbeat, which the server reports:
+
+```go
+scheduler := tamga.NewHeartbeatScheduler(client, machine.ID, interval,
+    tamga.WithHeartbeatSequence(identity),
+    tamga.WithHeartbeatOnSequence(func(seq tamga.HeartbeatSequence) {
+        if !seq.OK() {
+            log.Printf("heartbeat sequence: %s", seq.Status)
+        }
+    }))
+```
+
+Without the scheduler, call `PingHeartbeatWithSequence`. A status other than `ENROLLED` or `OK` is
+information, never a reason to stop pinging; `MachineAttributes.CloneStatus` carries the server's
+verdict, and a policy with `clone_response: RESTRICT` answers validation with `CLONE_DETECTED`
+after its grace period. `ErrHeartbeatSequenceNotSaved` means the ping worked but the value was not
+stored; the next ping recovers. The value kept in memory is a random per-process boot nonce, which
+is never stored. Without `WithHeartbeatSequence` the heartbeat is unchanged.
+
+### Replicas and stateless workloads
+
+- **Replicas** each need their own identity and storage (and so their own seat). Replicas sharing
+  one volume look like clones: the sequence is for one process per identity.
+- **Stateless workloads** (no persistent volume) should lease the seat: activate on start,
+  heartbeat while running, `DeleteMachine` on shutdown, under a policy with a heartbeat window and
+  culling so a killed container frees its seat. Keep the identity in `MemoryStateBackend`; each
+  start is a new machine, so the policy's `max_transfers_per_year` must allow the deletions.
 
 ## Artifacts
 
@@ -1098,6 +1153,19 @@ file, its machine file and a proof pair up under `VerifyLicenseAndMachine` and
 expired file is `Claims{ExpiresAt: time.Now().Add(-time.Hour)}`. For negative tests,
 `Key.SignWithRawContext` signs with any context string, to check that your code refuses a
 signature made for another format.
+
+### Live server tests
+
+`live_server_test.go` (activate with an installation identity, two sequenced heartbeats,
+deactivate) needs a running Tamga API and is skipped unless all three variables are set:
+
+```bash
+TAMGA_TEST_URL=https://api.example.com TAMGA_TEST_ACCOUNT=<account> \
+TAMGA_TEST_LICENSE_KEY=<key> go test -run TestLiveServer .
+```
+
+The license's policy must accept license-key authentication and allow an activation and a
+deactivation.
 
 ## Security notes
 
