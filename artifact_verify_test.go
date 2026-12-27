@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,6 +24,7 @@ type artifactServer struct {
 	filesize any // int or nil
 	auth     string
 	encoding string
+	missing  string // path suffix answered with 404
 	body     []byte
 	storage  int // requests that reached storage
 	stall    bool
@@ -33,6 +35,10 @@ func (s *artifactServer) start(t *testing.T) *Client {
 	release := make(chan struct{})
 	var base string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.missing != "" && strings.HasSuffix(r.URL.Path, s.missing) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/accounts/acct-123/artifacts/art-1":
 			checksum, filesize := "null", "null"
@@ -250,5 +256,65 @@ func TestDownloadArtifactTo_MaxBytes(t *testing.T) {
 				t.Fatalf("storage requests = %d, want %d", s.storage, tc.fetched)
 			}
 		})
+	}
+}
+
+func TestDownloadArtifact_VerifiedFailurePaths(t *testing.T) {
+	payload := []byte("the artifact bytes")
+	sum := sha256.Sum256(payload)
+	checksum := hex.EncodeToString(sum[:])
+	for _, tc := range []struct {
+		name     string
+		missing  string
+		maxBytes int64
+	}{
+		{name: "negative size limit", maxBytes: -1},
+		{name: "artifact not found", missing: "/artifacts/art-1"},
+		{name: "no download URL", missing: "/actions/download"},
+		{name: "storage refuses", missing: "/storage/a.bin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &artifactServer{checksum: checksum, body: payload, missing: tc.missing}
+			c := s.start(t)
+			var out bytes.Buffer
+
+			_, err := c.DownloadArtifactTo(context.Background(), "art-1", &out, DownloadArtifactOptions{MaxBytes: tc.maxBytes})
+
+			if err == nil || out.Len() != 0 {
+				t.Fatalf("error = %v with %d bytes written, want an error and nothing written", err, out.Len())
+			}
+		})
+	}
+}
+
+func TestDownloadArtifactFile_UnusableDestination(t *testing.T) {
+	payload := []byte("the artifact bytes")
+	sum := sha256.Sum256(payload)
+	s := &artifactServer{checksum: hex.EncodeToString(sum[:]), body: payload}
+	c := s.start(t)
+	dir := t.TempDir()
+	occupied := filepath.Join(dir, "occupied")
+	if err := os.MkdirAll(filepath.Join(occupied, "child"), 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	_, missingDirErr := c.DownloadArtifactFile(context.Background(), "art-1", filepath.Join(dir, "absent", "a.bin"), DownloadArtifactOptions{})
+	_, renameErr := c.DownloadArtifactFile(context.Background(), "art-1", occupied, DownloadArtifactOptions{})
+
+	if !errors.Is(missingDirErr, fs.ErrNotExist) {
+		t.Fatalf("missing directory error = %v", missingDirErr)
+	}
+	if renameErr == nil {
+		t.Fatal("downloading over a non-empty directory succeeded")
+	}
+	assertDirEntries(t, dir, "occupied")
+}
+
+func TestArtifactIntegrityError_Message(t *testing.T) {
+	err := &ArtifactIntegrityError{ArtifactID: "art-1", Field: "filesize", Want: "2", Got: "3"}
+
+	want := ErrArtifactIntegrity.Error() + ": artifact art-1: filesize is 3, expected 2"
+	if err.Error() != want {
+		t.Fatalf("Error() = %q, want %q", err.Error(), want)
 	}
 }

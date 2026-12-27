@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -354,5 +355,115 @@ func TestInstallationIdentity_RefusesAnotherInstallationsRecord(t *testing.T) {
 	}
 	if after, _, _ := state.Load(); !bytes.Equal(after, foreign) {
 		t.Fatal("the other installation's record was overwritten")
+	}
+}
+
+var errBackend = errors.New("backend unavailable")
+
+// faultyState fails the operation whose flag is set.
+type faultyState struct {
+	MemoryStateBackend
+	failLoad, failStore, failLock, forget bool
+}
+
+func (f *faultyState) Load() ([]byte, bool, error) {
+	if f.failLoad {
+		return nil, false, errBackend
+	}
+	if f.forget {
+		return nil, false, nil
+	}
+	return f.MemoryStateBackend.Load()
+}
+
+func (f *faultyState) Store(b []byte) error {
+	if f.failStore {
+		return errBackend
+	}
+	return f.MemoryStateBackend.Store(b)
+}
+
+func (f *faultyState) LockState() (func(), error) {
+	if f.failLock {
+		return nil, errBackend
+	}
+	return func() {}, nil
+}
+
+func TestNewInstallationIdentity_BackendFailures(t *testing.T) {
+	for name, state := range map[string]*faultyState{
+		"lock":  {failLock: true},
+		"load":  {failLoad: true},
+		"store": {failStore: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			identity, err := NewInstallationIdentity(state)
+
+			if identity != nil || !errors.Is(err, errBackend) {
+				t.Fatalf("identity = %v, error = %v, want the backend's error", identity, err)
+			}
+		})
+	}
+	if _, err := NewInstallationIdentity(nil); err == nil {
+		t.Fatal("a nil backend was accepted")
+	}
+	if _, err := NewInstallationStateBackend(""); err == nil {
+		t.Fatal("an empty state directory was accepted")
+	}
+	if _, err := newInstallationID(bytes.NewReader(nil)); !errors.Is(err, io.EOF) {
+		t.Fatalf("newInstallationID() error = %v, want the reader's error", err)
+	}
+}
+
+func TestInstallationIdentity_SaveRestoresAVanishedRecord(t *testing.T) {
+	state := &faultyState{}
+	identity, err := NewInstallationIdentity(state)
+	if err != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", err)
+	}
+	state.forget = true
+	if saveErr := identity.saveSequence("mach-1", "seq-1"); saveErr != nil {
+		t.Fatalf("saveSequence() error = %v", saveErr)
+	}
+	state.forget = false
+
+	reloaded, err := NewInstallationIdentity(state)
+	if err != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", err)
+	}
+	sequence, err := reloaded.sequenceFor("mach-1")
+
+	if err != nil || reloaded.ID() != identity.ID() || sequence == nil || *sequence != "seq-1" {
+		t.Fatalf("id = %s, sequence = %v, error = %v", reloaded.ID(), sequence, err)
+	}
+}
+
+func TestPingHeartbeatWithSequence_Failures(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(server.Close)
+	c, err := New("acct-123", WithBaseURL(server.URL), WithLicenseKey("lic-abc"))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	state := &faultyState{}
+	identity, err := NewInstallationIdentity(state)
+	if err != nil {
+		t.Fatalf("NewInstallationIdentity() error = %v", err)
+	}
+
+	_, _, refused := c.PingHeartbeatWithSequence(context.Background(), "mach-1", identity)
+	state.failLoad = true
+	_, _, unreadable := c.PingHeartbeatWithSequence(context.Background(), "mach-1", identity)
+
+	var apiErr *APIError
+	if !errors.As(refused, &apiErr) {
+		t.Fatalf("refused error = %v, want *APIError", refused)
+	}
+	if !errors.Is(unreadable, errBackend) || requests != 1 {
+		t.Fatalf("error = %v after %d requests, want the backend's error and no second request", unreadable, requests)
 	}
 }
