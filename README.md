@@ -547,8 +547,8 @@ offline activator; `NewInstallationStateBackend` uses its own file name.
 ### Heartbeat sequence
 
 Give the scheduler the identity and each heartbeat presents the value the server issued last time,
-and stores the next one before the call returns. Two copies of the same data diverge on their first
-heartbeat, which the server reports:
+and stores the next one before the call returns. A copy of the data ends up presenting a value that
+another process has already used up, and that conflict is what the server detects:
 
 ```go
 scheduler := tamga.NewHeartbeatScheduler(client, machine.ID, interval,
@@ -561,16 +561,30 @@ scheduler := tamga.NewHeartbeatScheduler(client, machine.ID, interval,
 ```
 
 Without the scheduler, call `PingHeartbeatWithSequence`. A status other than `ENROLLED` or `OK` is
-information, never a reason to stop pinging; `MachineAttributes.CloneStatus` carries the server's
-verdict, and a policy with `clone_response: RESTRICT` answers validation with `CLONE_DETECTED`
-after its grace period. `ErrHeartbeatSequenceNotSaved` means the ping worked but the value was not
-stored; the next ping recovers. Each process also sends a random boot nonce that lives in memory
-only. Without `WithHeartbeatSequence` the heartbeat is unchanged.
+information, never a reason to stop pinging. `ErrHeartbeatSequenceNotSaved` means the ping worked
+but the value was not stored; the next ping recovers. Each process also sends a random boot nonce
+that lives in memory only. Without `WithHeartbeatSequence` the heartbeat is unchanged.
+
+### What counts as a clone
+
+A restart is not a signal, and neither is the boot nonce changing back and forth on its own. The
+server detects a sequence **conflict**: a `DUPLICATE` or `REGRESSED` value presented by a process
+other than the one that advanced the sequence. The first conflict makes
+`MachineAttributes.CloneStatus` `SUSPECTED`, which clears by itself after the policy's grace
+period; sustained conflicts make it `CONFIRMED`. What happens then is the policy's choice:
+`CLONE_DETECTED` is answered only by a validation scoped to the machine's fingerprint, under a
+policy with `clone_response: RESTRICT`. A license key cannot delete a `CONFIRMED` machine: the
+server answers `409 CLONE_STATUS_LOCKED`, so releasing that seat takes a vendor credential.
 
 ### Replicas and stateless workloads
 
-- **Replicas** each need their own identity and storage (and so their own seat). Replicas sharing
-  one volume look like clones: the sequence is for one process per identity.
+- **Replicas** should each have their own identity and storage (and so their own seat). Copies of
+  one record are exactly what gets detected.
+- **Sharing one identity** between processes works only through storage they really share, with a
+  cross-process lock that works there, held over the whole load, ping and save. The SDK does not
+  do that for you: it locks the storage around the load and around the save, not across the
+  request. Take a lock of your own (a different file from the backend's) around each
+  `PingHeartbeatWithSequence` call, and do not use the scheduler for a shared identity.
 - **Stateless workloads** (no persistent volume) should lease the seat: activate on start,
   heartbeat while running, `DeleteMachine` on shutdown, under a policy with a heartbeat window and
   culling so a killed container frees its seat. Keep the identity in `MemoryStateBackend`; each
@@ -648,8 +662,8 @@ param, but the SDK sends only the transport you configure).
 | Query parameter | `?token=<token>` | `WithAuth(tamga.QueryParamAuth{Token: token})` |
 
 The session cookie also carries `Origin`, because the server treats a cookie without a matching
-`Origin` as no credential at all. The default is `https://app.tamga.sh`; set
-`WithPortalOrigin` to your server's `TAMGA_PORTAL_ORIGIN` (byte for byte, no trailing slash). No
+`Origin` as no credential at all. The default is `https://console.tamga.sh`; set
+`WithPortalOrigin` to your server's `TAMGA_CONSOLE_ORIGIN` (byte for byte, no trailing slash). No
 other transport sends `Origin`.
 
 Every request also carries `Tamga-Version` (`DefaultAPIVersion`, overridable with
