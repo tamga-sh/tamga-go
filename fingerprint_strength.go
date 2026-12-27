@@ -34,6 +34,9 @@ const (
 	// install time (os-machine-id): it survives neither a reinstall nor a
 	// cloned disk.
 	FingerprintStrengthOSInstall FingerprintStrength = "OS_INSTALL"
+	// FingerprintStrengthInstallation is an installation id the application
+	// generated and stored itself (tamga-install-v1, see InstallationIdentity).
+	FingerprintStrengthInstallation FingerprintStrength = "INSTALLATION"
 	// FingerprintStrengthCustom is a fingerprint the vendor chose. The server
 	// can say nothing about it.
 	FingerprintStrengthCustom FingerprintStrength = "CUSTOM"

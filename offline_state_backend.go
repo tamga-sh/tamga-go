@@ -111,6 +111,15 @@ type FileStateBackend struct {
 	// afterLstat runs between Load's Lstat and its open; a test swaps the file there.
 	afterLstat func()
 	dir        string
+	// name is the record file inside dir; "" means offlineStateFileName.
+	name string
+}
+
+func (f *FileStateBackend) fileName() string {
+	if f.name == "" {
+		return offlineStateFileName
+	}
+	return f.name
 }
 
 // NewFileStateBackend returns a backend that stores its record in dir. It
@@ -136,7 +145,7 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("tamga: read offline state: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	info, err := root.Lstat(offlineStateFileName)
+	info, err := root.Lstat(f.fileName())
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -158,7 +167,7 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 	if open == nil {
 		open = openStateFile
 	}
-	file, err := open(f.dir, root, offlineStateFileName)
+	file, err := open(f.dir, root, f.fileName())
 	if err != nil {
 		// An open errno says "tampered" only when a fresh Lstat confirms the
 		// entry is no regular file any more. A regular file that fails to open
@@ -166,7 +175,7 @@ func (f *FileStateBackend) Load() ([]byte, bool, error) {
 		// spurious ELOOP) is a backend error: tampered triggers the activation
 		// recovery, which overwrites the installed bundle and the receipts.
 		if isSymlinkOpenError(err) {
-			if again, lerr := root.Lstat(offlineStateFileName); lerr == nil && !again.Mode().IsRegular() {
+			if again, lerr := root.Lstat(f.fileName()); lerr == nil && !again.Mode().IsRegular() {
 				return nil, false, fmt.Errorf("%w: the state file is a symbolic link", ErrStateTampered)
 			}
 		}
@@ -210,9 +219,9 @@ func (f *FileStateBackend) Store(data []byte) error {
 	// A symlink is replaced (the rename below swaps the link itself, it never
 	// follows it); a directory, pipe, socket or device is damage that is never
 	// deleted, so the caller is asked to remove it.
-	if info, lerr := root.Lstat(offlineStateFileName); lerr == nil && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0 {
+	if info, lerr := root.Lstat(f.fileName()); lerr == nil && !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0 {
 		return fmt.Errorf("tamga: write offline state: %s is not a regular file; remove it and try again",
-			filepath.Join(f.dir, offlineStateFileName))
+			filepath.Join(f.dir, f.fileName()))
 	}
 	sweepStaleTemps(root, time.Now())
 	tmpName, err := writeTemp(root, data)
@@ -223,7 +232,7 @@ func (f *FileStateBackend) Store(data []byte) error {
 	if rename == nil {
 		rename = (*os.Root).Rename
 	}
-	err = retryRename(func() error { return rename(root, tmpName, offlineStateFileName) }, runtime.GOOS, time.Sleep)
+	err = retryRename(func() error { return rename(root, tmpName, f.fileName()) }, runtime.GOOS, time.Sleep)
 	if err != nil {
 		_ = root.Remove(tmpName)
 		return fmt.Errorf("tamga: write offline state: %w", err)
