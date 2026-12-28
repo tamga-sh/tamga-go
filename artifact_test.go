@@ -569,3 +569,18 @@ func TestArtifactIDsArePathEscaped(t *testing.T) {
 		t.Errorf("path = %q, want the id escaped rather than traversing", gotPath)
 	}
 }
+
+func TestGetArtifact_DecodesTheReleaseID(t *testing.T) {
+	c, closeFn := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"id":"art-1","type":"artifacts","attributes":{"releaseId":"rel-1","filename":"a.bin","status":"UPLOADED"}}}`))
+	})
+	defer closeFn()
+
+	artifact, err := c.GetArtifact(context.Background(), "art-1")
+	if err != nil {
+		t.Fatalf("GetArtifact() error = %v", err)
+	}
+	if artifact.Attributes.ReleaseID != "rel-1" {
+		t.Errorf("ReleaseID = %q", artifact.Attributes.ReleaseID)
+	}
+}

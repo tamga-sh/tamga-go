@@ -232,6 +232,19 @@ var (
 	ErrSecretKeyMissing = &APIError{HTTPStatus: 422, Err: Error{Code: "SECRET_KEY_MISSING"}}
 )
 
+// Request-parsing refusals and the artifact readiness refusal. A code with no
+// sentinel still arrives as an *APIError carrying the status, code and detail.
+var (
+	// ErrArtifactNotReady: a download of an artifact with no finished upload.
+	// Only vendor credentials see it; others get ErrNotFound.
+	ErrArtifactNotReady     = &APIError{HTTPStatus: 409, Err: Error{Code: "ARTIFACT_NOT_READY"}}
+	ErrInvalidQuery         = &APIError{HTTPStatus: 400, Err: Error{Code: "INVALID_QUERY"}}
+	ErrInvalidPath          = &APIError{HTTPStatus: 400, Err: Error{Code: "INVALID_PATH"}}
+	ErrInvalidRequestBody   = &APIError{HTTPStatus: 400, Err: Error{Code: "INVALID_REQUEST_BODY"}}
+	ErrUnsupportedMediaType = &APIError{HTTPStatus: 415, Err: Error{Code: "UNSUPPORTED_MEDIA_TYPE"}}
+	ErrUnprocessableBody    = &APIError{HTTPStatus: 422, Err: Error{Code: "UNPROCESSABLE_BODY"}}
+)
+
 // Create-time policy-limit sentinels (HTTP 422). These are emitted by
 // POST /machines and POST /processes *at creation time*, before any
 // validate call — they are a different wire vocabulary from the
