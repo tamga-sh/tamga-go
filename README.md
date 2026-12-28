@@ -296,8 +296,10 @@ term. If you want a bounded offline window, request a `ttl` at checkout and veri
 | `GetLicensePolicy(id)` | `GET /licenses/{id}/policy` | The policy read that works under a license key. |
 | `GetPolicy(id)` | `GET /policies/{id}` | Needs `policy.read`; **403s under a license key**. |
 | `HeartbeatIntervalForLicense(id)` | — | The policy's window / 3, ready for `NewHeartbeatScheduler`. |
-| `CheckUpgrade(opts)` | `GET /releases/actions/upgrade` | Four required query params; `offered == false` is **not** "up to date". |
-| `ListReleaseArtifacts(releaseID, opts)` | `GET /releases/{id}/artifacts` | Keyset. Does **not** apply the release read gate — listing an artifact is not evidence it can be downloaded. |
+| `CheckUpgrade(opts)` | `GET /releases/actions/upgrade` | Patch releases only unless `Constraint` is set; `offered == false` is **not** "up to date". |
+| `ListReleases(opts)` | `GET /releases` | Offset pages. A license sees only the releases it may reach. |
+| `GetRelease(id)` | `GET /releases/{id}` | One release. |
+| `ListReleaseArtifacts(releaseID, opts)` | `GET /releases/{id}/artifacts` | Keyset. Applies the release read gate. |
 | `GetArtifact(id)` | `GET /artifacts/{id}` | Metadata only; `RedirectURL` is always nil here. |
 | `ArtifactDownloadURL(id, opts)` | `GET /artifacts/{id}/actions/download` | Sends `?redirect=false` and never follows a redirect. Returns the presigned URL. |
 | `DownloadArtifact(id, opts)` | — | The URL above, fetched from storage with **no** credentials attached. |
@@ -591,18 +593,61 @@ dead-heartbeat cull does not remove a `CONFIRMED` machine either.
   culling so a killed container frees its seat. Keep the identity in `MemoryStateBackend`; each
   start is a new machine, so the policy's `max_transfers_per_year` must allow the deletions.
 
-## Artifacts
+## Releases and artifacts
 
-Once `CheckUpgrade` reports that a newer release is available, the artifacts are its uploaded
-files:
+`ListReleases` and `GetRelease` read releases; `CheckUpgrade` asks whether a newer one is on offer.
+With no `Constraint` the server offers **patch releases only** (`~x.y.z` of `Version`); a
+constraint such as `>=1.0.0` widens that. `Version` is plain semver (a `v` prefix is
+`422 INVALID_VERSION`), and `204` (`offered == false`) means nothing newer is on offer.
 
 ```go
-page, err := client.ListReleaseArtifacts(ctx, release.ID, tamga.ListOptions{})
-artifact, err := client.GetArtifact(ctx, page.Items[0].ID)
-
-body, err := client.DownloadArtifact(ctx, artifact.ID, tamga.DownloadArtifactOptions{
-    TTL: 10 * time.Minute, // optional; [1 minute, 1 week]
+release, offered, err := client.CheckUpgrade(ctx, tamga.UpgradeOptions{
+    ProductID: productID, Platform: "linux", Filetype: "tar.gz",
+    Version: "1.2.0", Constraint: ">=1.0.0",
 })
+if err != nil || !offered {
+    return err
+}
+
+// A release holds artifacts for several platforms, so choose by platform, arch and
+// status. Follow page.NextCursor if a release can have more than 100.
+page, err := client.ListReleaseArtifacts(ctx, release.ID, tamga.ListOptions{})
+if err != nil {
+    return err
+}
+var artifact *tamga.Artifact
+for i, a := range page.Items {
+    at := a.Attributes
+    if at.Status == "UPLOADED" && at.Platform != nil && *at.Platform == "linux" &&
+        at.Arch != nil && *at.Arch == "amd64" {
+        artifact = &page.Items[i]
+        break
+    }
+}
+if artifact == nil {
+    return errors.New("no artifact for this platform")
+}
+_, err = client.DownloadArtifactFile(ctx, artifact.ID, "update.tar.gz", tamga.DownloadArtifactOptions{})
+```
+
+For a container image, `Filetype: "oci"` offers releases that bind one; pull it from the
+registry by tag or digest.
+
+```go
+release, offered, err := client.CheckUpgrade(ctx, tamga.UpgradeOptions{
+    ProductID: productID, Filetype: "oci", Package: "api", Platform: "linux/amd64",
+    Version: "1.2.0", Constraint: ">=1.0.0",
+})
+```
+
+A download URL is valid for at most 300 seconds for a license key (vendor and product tokens may
+ask for up to a week with `TTL`), so fetch it straight away.
+
+```go
+body, err := client.DownloadArtifact(ctx, artifact.ID, tamga.DownloadArtifactOptions{})
+if err != nil {
+    return err
+}
 defer body.Close()
 ```
 
@@ -636,9 +681,7 @@ TLS, so this detects corruption and a tampered storage object, not a compromised
 `ArtifactAttributes.Signature` with your own key for that.
 
 A `403` from the download action is **not** necessarily an auth misconfiguration: the handler
-enforces the owning release's read gate as well as the `artifact.download` permission, so a
-`CLOSED` release's binary is refused even to a caller that holds it — and the same artifact is
-still visible through `ListReleaseArtifacts` and `GetArtifact`, which do not apply that gate.
+enforces the owning release's read gate as well as the `artifact.download` permission.
 
 `ArtifactAttributes` carries the same two-rules-at-once serialization trap as
 `ReleaseAttributes`: the struct is camelCased, so `redirect_url` is `redirectUrl` on the wire,
@@ -1426,7 +1469,7 @@ Every claim below is implemented at the cited location.
 - **`CheckUpgrade`'s "no update" answer is deliberately ambiguous.** `GET
   /releases/actions/upgrade` takes four **required** query parameters — `product` (a UUID, not a
   code), `platform`, `filetype` (one word, not a filename) and `version` — plus optional
-  `channel` and `constraint`; omitting `channel` matches every channel including alpha and dev,
+  `channel`, `constraint` and `package`; omitting `channel` matches every channel including alpha and dev,
   and omitting `constraint` means patch-only. A `204` means either "no newer release matches"
   **or** "a newer release exists and this license is not entitled to move to it", and the server
   refuses to distinguish them so that a refusal cannot leak a release's existence. `CheckUpgrade`
