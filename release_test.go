@@ -253,8 +253,28 @@ func TestCheckUpgrade_RefusesAnIncompleteQueryLocally(t *testing.T) {
 				t.Fatal("CheckUpgrade() error = nil for an incomplete query")
 			}
 			if calls != 0 {
-				t.Errorf("made %d requests; the server answers this one in plain text, so refuse it locally", calls)
+				t.Errorf("made %d requests; the server answers this one with a 400, so refuse it locally", calls)
 			}
 		})
+	}
+}
+
+func TestCheckUpgrade_SendsThePackageForAnImageCheck(t *testing.T) {
+	var gotQuery url.Values
+	c, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.Query()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	defer closeFn()
+
+	_, offered, err := c.CheckUpgrade(context.Background(), UpgradeOptions{
+		ProductID: "prod-uuid", Platform: "linux/amd64", Filetype: "oci", Version: "1.2.0",
+		Constraint: ">=1.0.0", Package: "api",
+	})
+	if err != nil || offered {
+		t.Fatalf("offered = %v, error = %v", offered, err)
+	}
+	if gotQuery.Get("package") != "api" || gotQuery.Get("platform") != "linux/amd64" || gotQuery.Get("constraint") != ">=1.0.0" {
+		t.Errorf("query = %s", gotQuery.Encode())
 	}
 }

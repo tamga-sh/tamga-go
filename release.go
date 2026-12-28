@@ -52,34 +52,39 @@ type ReleaseAttributes struct {
 
 // UpgradeOptions configures CheckUpgrade.
 //
-// The first four fields are all REQUIRED by the server — its query
-// extractor declares them as bare values rather than Options, so omitting
-// any one is a plain-text 400 rather than a JSON:API error document, and
-// this SDK refuses the call locally instead of sending it.
+// ProductID, Platform, Filetype and Version are REQUIRED by the server (400
+// INVALID_QUERY), so this SDK refuses an incomplete call locally.
 type UpgradeOptions struct {
 	// ProductID is the product's UUID, not its code or key.
 	ProductID string
 	// Platform is the release platform key (the same value a
-	// release-platforms resource carries as `key`).
+	// release-platforms resource carries as `key`). With Filetype "oci" it is
+	// os[/arch[/variant]] ("linux", "linux/arm64"); a part left out matches
+	// any, and a single-manifest image matches every value.
 	Platform string
 	// Filetype is the release filetype key — one word, e.g. "dmg",
-	// "exe", "tar.gz" as the server names it. It is NOT a filename.
+	// "exe", "tar.gz" as the server names it. It is NOT a filename. "oci" offers
+	// releases that bind a container image instead of an uploaded artifact.
 	Filetype string
 	// Version is the caller's currently-installed version, the baseline
-	// the server compares candidate releases against.
+	// the server compares candidate releases against. Plain semver: a "v"
+	// prefix is 422 INVALID_VERSION.
 	Version string
 	// Channel optionally restricts the search to one release channel.
 	// Omitting it matches EVERY channel, alpha and dev included — pass
 	// "stable" (or whatever the product's channels are named) unless
 	// pre-release builds really are wanted.
 	Channel string
-	// Constraint optionally bounds how far the version may move, in the
-	// server's own constraint syntax. Omitting it defaults to
-	// patch-only.
+	// Constraint bounds how far the version may move. Without it the server
+	// offers patch releases only (~x.y.z of Version); pass for example
+	// ">=1.0.0" to be offered minor and major releases.
 	Constraint string
+	// Package is a package key. With Filetype "oci" it narrows the offer to
+	// that package's image.
+	Package string
 }
 
-// validate refuses a call the server would answer with a plain-text 400.
+// validate refuses a call the server would answer with 400.
 func (o UpgradeOptions) validate() error {
 	for _, required := range []struct {
 		name  string
@@ -110,11 +115,18 @@ func (o UpgradeOptions) query() url.Values {
 	if o.Constraint != "" {
 		q.Set("constraint", o.Constraint)
 	}
+	if o.Package != "" {
+		q.Set("package", o.Package)
+	}
 	return q
 }
 
 // CheckUpgrade asks whether a newer release is available to this caller.
 // GET /v1/accounts/{account_id}/releases/actions/upgrade.
+//
+// With no Constraint the server offers patch releases only (~x.y.z of
+// Version); Constraint (for example ">=1.0.0") widens that. A "v" prefix on
+// Version is 422 INVALID_VERSION. 204 means nothing newer is on offer.
 //
 // Returns (release, true, nil) when the server offers one, and
 // (nil, false, nil) when it answers 204 No Content.
@@ -145,10 +157,9 @@ func (o UpgradeOptions) query() url.Values {
 //     A Licensed product needs a bearer carrying release.read; a Closed
 //     product admits only admin, developer and product-token roles, so a
 //     license key gets 403 there unconditionally.
-//   - 400 — a malformed or incomplete query. The server answers that one
-//     in plain text rather than JSON:API, so it surfaces as a synthetic
-//     UNKNOWN code; the four required fields are checked locally first to
-//     keep that from being the usual case.
+//   - 400 INVALID_QUERY — a malformed query. A server older than that code
+//     answers in plain text, which surfaces as UNKNOWN.
+//   - 422 INVALID_VERSION or INVALID_CONSTRAINT.
 //
 // The route takes optional auth so an Open product's updater keeps
 // working with no credential, but this SDK sends its configured transport
