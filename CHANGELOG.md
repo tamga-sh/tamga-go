@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.9.0](https://github.com/tamga-sh/tamga-go/compare/v1.8.0...v1.9.0) (2026-12-28)
+
+
+### Features
+
+* add release listing and reads and the package upgrade check for container images ([#63](https://github.com/tamga-sh/tamga-go/issues/63)) ([34a9b3b](https://github.com/tamga-sh/tamga-go/commit/34a9b3ba55a621de85a527b5b9e3aa4d7786a7b0))
+* add verified downloads, installation identity and heartbeat sequence ([#61](https://github.com/tamga-sh/tamga-go/issues/61)) ([55f1552](https://github.com/tamga-sh/tamga-go/commit/55f1552d09133646bed83a02c3f6fec8a0f8164e))
+
 ## [1.8.0](https://github.com/tamga-sh/tamga-go/compare/v1.7.1...v1.8.0) (2026-12-15)
 
 
