@@ -60,6 +60,7 @@ type ArtifactAttributes struct {
 	Arch        *string         `json:"arch"`
 	Signature   *string         `json:"signature"`
 	RedirectURL *string         `json:"redirectUrl"`
+	ReleaseID   string          `json:"releaseId"`
 	Filename    string          `json:"filename"`
 	Status      string          `json:"status"`
 	Created     string          `json:"created"`
@@ -87,10 +88,9 @@ type ArtifactPage struct {
 // ListOptions.Limit sends an explicit limit of 100 (the server maximum)
 // rather than accepting the server's silent 25-row default.
 //
-// Unlike the download action, this route enforces only the `artifact.read`
-// permission — it does not consult the owning release's read gate, so a
-// CLOSED release's artifacts are listed here and refused at download.
-// Discovering an artifact is therefore not evidence it can be fetched.
+// The route applies the owning release's read gate. A license also does not
+// see artifacts whose upload is not finished; vendor credentials do, so check
+// ArtifactAttributes.Status before choosing one.
 func (c *Client) ListReleaseArtifacts(ctx context.Context, releaseID string, opts ListOptions) (*ArtifactPage, error) {
 	path := fmt.Sprintf("/releases/%s/artifacts", escapePathSegment(releaseID))
 	limit := effectivePageLimit(opts.Limit)
@@ -130,7 +130,9 @@ func (c *Client) GetArtifact(ctx context.Context, artifactID string) (*Artifact,
 }
 
 // ArtifactDownloadTTLMin and ArtifactDownloadTTLMax bound
-// DownloadArtifactOptions.TTL. The server validates the same range
+// DownloadArtifactOptions.TTL. A license-key or anonymous caller's URL is
+// valid for at most 300 seconds whatever it asks; vendor and product tokens may
+// use the whole range. The server validates the same range
 // (artifacts/service.rs — PRESIGN_TTL_MIN/PRESIGN_TTL_MAX) and answers a
 // 422 outside it; this package refuses locally first so the failure names
 // the field instead of arriving as a server error.
@@ -143,8 +145,9 @@ const (
 // DownloadArtifact. The zero value is valid and lets the server choose the
 // presigned URL's lifetime.
 type DownloadArtifactOptions struct {
-	// TTL is how long the presigned storage URL stays valid. Zero means
-	// "let the server decide". The wire parameter counts whole seconds, so
+	// TTL is how long the presigned storage URL stays valid. Zero means the
+	// server's default, 300 seconds, which is also the most a license key is
+	// ever given. The wire parameter counts whole seconds, so
 	// a sub-second TTL would truncate to 0 and be refused by the server as
 	// out of range — validate rejects it locally instead, naming the field.
 	TTL time.Duration
@@ -198,13 +201,10 @@ func (o DownloadArtifactOptions) query() (url.Values, error) {
 // string, and S3-compatible storage commonly rejects a request that also
 // carries an Authorization header.
 //
-// A 403 here is not necessarily an auth misconfiguration. The handler
-// enforces the owning release's read gate (enforce_release_access) as well
-// as the `artifact.download` permission, so a CLOSED release's binary is
-// refused even to a caller that holds the permission — and the same
-// artifact is still visible through ListReleaseArtifacts and GetArtifact,
-// which do not apply that gate. Check the release's status before
-// concluding the token is wrong.
+// A 403 here is not necessarily an auth misconfiguration: the handler
+// enforces the owning release's read gate as well as the `artifact.download`
+// permission. A vendor credential asking for an artifact with no finished
+// upload gets ErrArtifactNotReady.
 //
 // A 422 STORAGE_UNAVAILABLE means the server has no storage backend
 // configured at all, which no client action resolves.
