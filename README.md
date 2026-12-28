@@ -1488,8 +1488,6 @@ Every claim below is implemented at the cited location.
   `GET|PATCH /machines/{id}/{group,owner}` return `groups` and `users` resource types this SDK
   does not model, and reassigning a machine's owner or group is an admin-console concern rather
   than an embedded-client one. A deliberate scope decision, not an oversight.
-- **No RFC 9421 response-signature verification** — no API response is ever signed today, so
-  there is nothing to verify.
 
 ## Documentation
 
