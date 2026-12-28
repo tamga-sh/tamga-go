@@ -123,10 +123,10 @@ func (a LicenseKeyAuth) String() string { return "tamga.LicenseKeyAuth{Key: ***}
 // GoString implements fmt.GoStringer without exposing the credential.
 func (a LicenseKeyAuth) GoString() string { return a.String() }
 
-// SessionCookieAuth sends Cookie: Tamga-Session=<uuid>. Implemented for
-// completeness only: this transport is browser/portal-only, requires a
-// matching Origin header the server checks against, and is not relevant to
-// a non-browser SDK consumer — most callers should use LicenseKeyAuth,
+// SessionCookieAuth sends Cookie: Tamga-Session=<uuid>. The server accepts it
+// only together with a matching Origin header, which the Client adds for this
+// transport (see WithPortalOrigin and DefaultPortalOrigin). It is browser and
+// portal oriented and is not relevant to a non-browser SDK consumer — most callers should use LicenseKeyAuth,
 // BearerAuth, or BasicAuth instead.
 type SessionCookieAuth struct {
 	SessionID string
@@ -207,9 +207,6 @@ func sanitizeVersion(version string) string {
 // ResponseInfo carries response headers a caller may want to read off any
 // successful response or *APIError for support/debugging purposes.
 //
-// Deliberately not modeled: Tamga-Environment (no server code path reads
-// it yet — planned EE feature).
-//
 // X-RateLimit-* is a different case and this comment used to get it wrong.
 // It claimed the headers were "declared in the CORS allowlist only, never set
 // by any handler". They are set: the rate-limit middleware writes four of them
@@ -233,6 +230,9 @@ type ResponseInfo struct {
 	TamgaEdition string
 	// TamgaMode is "singleplayer" or "multiplayer".
 	TamgaMode string
+	// TamgaEnvironment is the code of the environment the request resolved
+	// to, echoed by the server only when one was selected or inherited.
+	TamgaEnvironment string
 	// RequestID is X-Request-Id, useful to log for support — correlates a
 	// client-side error with server-side logs.
 	RequestID string
@@ -247,5 +247,7 @@ func ResponseInfoFromHeader(h http.Header) ResponseInfo {
 		TamgaEdition: h.Get("Tamga-Edition"),
 		TamgaMode:    h.Get("Tamga-Mode"),
 		RequestID:    h.Get("X-Request-Id"),
+
+		TamgaEnvironment: h.Get("Tamga-Environment"),
 	}
 }

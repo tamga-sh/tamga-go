@@ -50,7 +50,11 @@ func (f *FileStateBackend) LockState() (func(), error) {
 	if err := os.MkdirAll(f.dir, 0o700); err != nil {
 		return nil, fmt.Errorf("tamga: offline state directory: %w", err)
 	}
-	file, err := openLockFile(filepath.Join(f.dir, stateLockFileName))
+	lockName := stateLockFileName
+	if f.name != "" {
+		lockName = "." + f.name + ".lock"
+	}
+	file, err := openLockFile(filepath.Join(f.dir, lockName))
 	if err != nil {
 		return nil, fmt.Errorf("tamga: lock offline state: %w", err)
 	}

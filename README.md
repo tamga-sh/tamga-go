@@ -303,6 +303,9 @@ term. If you want a bounded offline window, request a `ttl` at checkout and veri
 | `DownloadArtifact(id, opts)` | — | The URL above, fetched from storage with **no** credentials attached. |
 | `CanonicalFingerprint(components...)` | — | Pure function. Canonicalises caller-chosen components into a stable fingerprint. |
 | `Health()` | `GET /v1/health` | Sent with **no credential** and no account prefix; flat body, not JSON:API. |
+| `PingHeartbeatWithSequence(id, identity)` | `POST /machines/{id}/actions/ping-heartbeat` | Clone detection; see [Licensing in containers](#licensing-in-containers). |
+| `NewInstallationIdentity(state)` | — | Persistent random identity usable as a fingerprint. |
+| `DownloadArtifactFile(id, path, opts)` / `DownloadArtifactTo(id, w, opts)` | — | Checksum- and size-verified download. |
 
 Re-activating a machine that is already registered is a `409 FINGERPRINT_TAKEN` from
 `ActivateMachine`, because the server checks uniqueness before its quota limits so that a
@@ -521,6 +524,73 @@ minimum). Machines created before the server tracked this, and every response fr
 server, read as `FingerprintStrengthUnreported` with no scheme and no source. A signed `.machine`
 file carries the same four attributes when the server that issued it knew them.
 
+## Licensing in containers
+
+A container, a cloned virtual machine template or a serverless worker has no hardware worth
+fingerprinting. `InstallationIdentity` generates a random id once, keeps it in storage you choose,
+and derives the machine fingerprint from it (rated `INSTALLATION` by the server):
+
+```go
+state, err := tamga.NewInstallationStateBackend("/var/lib/myapp/license") // a persistent volume
+identity, err := tamga.NewInstallationIdentity(state)
+
+machine, meta, err := client.ActivateMachineWith(ctx, identity, tamga.CreateMachineOptions{
+    LicenseID: licenseID,
+}, nil)
+```
+
+`state` is any `StateBackend` (the interface the offline activator uses), so a database row or a
+secret store works too. A record that is not an installation record is refused with
+`ErrInstallationState` and never overwritten, so do not share one `NewFileStateBackend` with the
+offline activator; `NewInstallationStateBackend` uses its own file name.
+
+### Heartbeat sequence
+
+Give the scheduler the identity and each heartbeat presents the value the server issued last time,
+and stores the next one before the call returns. A copy of the data ends up presenting a value that
+another process has already used up, and that conflict is what the server detects:
+
+```go
+scheduler := tamga.NewHeartbeatScheduler(client, machine.ID, interval,
+    tamga.WithHeartbeatSequence(identity),
+    tamga.WithHeartbeatOnSequence(func(seq tamga.HeartbeatSequence) {
+        if !seq.OK() {
+            log.Printf("heartbeat sequence: %s", seq.Status)
+        }
+    }))
+```
+
+Without the scheduler, call `PingHeartbeatWithSequence`. A status other than `ENROLLED` or `OK` is
+information, never a reason to stop pinging. `ErrHeartbeatSequenceNotSaved` means the ping worked
+but the value was not stored; the next ping recovers. Each process also sends a random boot nonce
+that lives in memory only. Without `WithHeartbeatSequence` the heartbeat is unchanged.
+
+### What counts as a clone
+
+A restart is not a signal, and neither is the boot nonce changing back and forth on its own. The
+server detects a sequence **conflict**: a `DUPLICATE` or `REGRESSED` value presented by a process
+other than the one that advanced the sequence. The first conflict makes
+`MachineAttributes.CloneStatus` `SUSPECTED`, which clears by itself after the policy's grace
+period; sustained conflicts make it `CONFIRMED`. What happens then is the policy's choice:
+`CLONE_DETECTED` is answered only by a validation scoped to the machine's fingerprint, under a
+policy with `clone_response: RESTRICT`. A license key cannot delete a `CONFIRMED` machine: the
+server answers `409 CLONE_STATUS_LOCKED`, so releasing that seat takes a vendor credential. The
+dead-heartbeat cull does not remove a `CONFIRMED` machine either.
+
+### Replicas and stateless workloads
+
+- **Replicas** should each have their own identity and storage (and so their own seat). Copies of
+  one record are exactly what gets detected.
+- **Sharing one identity** between processes works only through storage they really share, with a
+  cross-process lock that works there, held over the whole load, ping and save. The SDK does not
+  do that for you: it locks the storage around the load and around the save, not across the
+  request. Take a lock of your own (a different file from the backend's) around each
+  `PingHeartbeatWithSequence` call, and do not use the scheduler for a shared identity.
+- **Stateless workloads** (no persistent volume) should lease the seat: activate on start,
+  heartbeat while running, `DeleteMachine` on shutdown, under a policy with a heartbeat window and
+  culling so a killed container frees its seat. Keep the identity in `MemoryStateBackend`; each
+  start is a new machine, so the policy's `max_transfers_per_year` must allow the deletions.
+
 ## Artifacts
 
 Once `CheckUpgrade` reports that a newer release is available, the artifacts are its uploaded
@@ -546,8 +616,24 @@ routes the request through a redirect-suppressing copy of the configured HTTP cl
 server or proxy that redirects anyway cannot cause one to be followed. `DownloadArtifact` then
 fetches the returned URL with no credentials at all.
 
-Nothing in that path authenticates the bytes. Verify the download against
-`ArtifactAttributes.Checksum` before installing or executing anything.
+Nothing in that path authenticates the bytes, so use the verifying helpers to install anything:
+
+```go
+// Temporary file next to the destination; it replaces the destination only after
+// the checksum and size match, and is removed on any failure.
+artifact, err := client.DownloadArtifactFile(ctx, artifactID, "update.bin", tamga.DownloadArtifactOptions{})
+if errors.Is(err, tamga.ErrArtifactIntegrity) {
+    // wrong bytes: never install them
+}
+```
+
+`DownloadArtifactTo` streams into an `io.Writer` instead; the bytes arrive before they can be
+verified, so discard them on any error. Both check SHA-256, SHA-384 or SHA-512 (hex or base64)
+and `filesize`, and return `ErrArtifactNotVerifiable` without downloading when the artifact has no
+usable checksum. With the SDK's own HTTP client the transfer is bounded by an idle timeout and your
+`ctx`, not by `DefaultTimeout`; `DownloadArtifact` still is. The checksum comes from the API over
+TLS, so this detects corruption and a tampered storage object, not a compromised API; check
+`ArtifactAttributes.Signature` with your own key for that.
 
 A `403` from the download action is **not** necessarily an auth misconfiguration: the handler
 enforces the owning release's read gate as well as the `artifact.download` permission, so a
@@ -573,11 +659,19 @@ param, but the SDK sends only the transport you configure).
 | Basic — email/password | `Authorization: Basic base64(email:password)` | `WithAuth(tamga.NewBasicAuthEmailPassword(email, password))` |
 | Basic — token | `Authorization: Basic base64(token:)` (empty password) | `WithAuth(tamga.NewBasicAuthToken(token))` |
 | Basic — license key | `Authorization: Basic base64(license:<key>)` | `WithAuth(tamga.NewBasicAuthLicenseKey(key))` |
-| Session cookie | `Cookie: Tamga-Session=<uuid>` | `WithAuth(tamga.SessionCookieAuth{SessionID: id})` — browser/portal only, not relevant to most Go consumers |
+| Session cookie | `Cookie: Tamga-Session=<uuid>` plus `Origin` | `WithAuth(tamga.SessionCookieAuth{SessionID: id})` — browser/portal only, not relevant to most Go consumers |
 | Query parameter | `?token=<token>` | `WithAuth(tamga.QueryParamAuth{Token: token})` |
 
+The session cookie also carries `Origin`, because the server treats a cookie without a matching
+`Origin` as no credential at all. The default is `https://console.tamga.sh`; set
+`WithPortalOrigin` to your server's `TAMGA_CONSOLE_ORIGIN` (byte for byte, no trailing slash). No
+other transport sends `Origin`.
+
 Every request also carries `Tamga-Version` (`DefaultAPIVersion`, overridable with
-`WithAPIVersion`) and, if set, `Tamga-OTP` via `WithOTP`. Requests are bounded by
+`WithAPIVersion`) and, if set, `Tamga-OTP` via `WithOTP` and `Tamga-Environment` via
+`WithEnvironment("<id-or-code>")` (environments are an Enterprise Edition feature; a server without
+it answers `402 EE_REQUIRED`). The response's `ResponseInfo.TamgaEnvironment` echoes the code the
+request resolved to. Requests are bounded by
 `DefaultTimeout` (45s) unless you supply your own `*http.Client` via `WithHTTPClient`.
 
 > **License-key auth is off by default server-side.** The license's policy must set
@@ -1075,6 +1169,19 @@ expired file is `Claims{ExpiresAt: time.Now().Add(-time.Hour)}`. For negative te
 `Key.SignWithRawContext` signs with any context string, to check that your code refuses a
 signature made for another format.
 
+### Live server tests
+
+`live_server_test.go` (activate with an installation identity, two sequenced heartbeats,
+deactivate) needs a running Tamga API and is skipped unless all three variables are set:
+
+```bash
+TAMGA_TEST_URL=https://api.example.com TAMGA_TEST_ACCOUNT=<account> \
+TAMGA_TEST_LICENSE_KEY=<key> go test -run TestLiveServer .
+```
+
+The license's policy must accept license-key authentication and allow an activation and a
+deactivation.
+
 ## Security notes
 
 Every claim below is implemented at the cited location.
@@ -1242,7 +1349,7 @@ Every claim below is implemented at the cited location.
   ```
 - **`QuickValidate` does not always record the validation.** The server skips the
   `last_validated_at` write whenever the request carries an `Origin` header, and the response is
-  byte-identical either way. This SDK never sets `Origin`, but a proxy or service mesh can — and
+  byte-identical either way. Only the session-cookie transport sets `Origin` in this SDK, but a proxy or service mesh can also add one — and
   a license whose `last_validated_at` stays NULL reports `INACTIVE` and keeps firing
   check-in-overdue webhooks. Use `ValidateByID` when the write must be guaranteed.
 - **Machine `Memory` and `Disk` are MEGABYTES, not bytes** — on both `MachineAttributes` and

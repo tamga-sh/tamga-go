@@ -27,8 +27,11 @@ const defaultBaseURL = "https://api.tamga.sh"
 // Client is the Tamga API client. Every public method takes
 // context.Context as its first argument. Construct with New.
 type Client struct {
-	auth         AuthTransport
-	httpClient   *http.Client
+	auth       AuthTransport
+	httpClient *http.Client
+	// builtinHTTP is the client New created, to tell it apart from one the
+	// caller supplied with WithHTTPClient.
+	builtinHTTP  *http.Client
 	entCache     *entitlementCache
 	signing      *responseSigning
 	nonceSource  func() string
@@ -37,6 +40,8 @@ type Client struct {
 	apiVersion   string
 	otp          string
 	productID    string
+	portalOrigin string
+	environment  string
 	maxRetries   int
 	entCacheOnce sync.Once
 }
@@ -108,6 +113,34 @@ func WithOTP(code string) Option {
 	return func(c *Client) { c.otp = code }
 }
 
+// DefaultPortalOrigin is the Origin sent with a SessionCookieAuth credential
+// when WithPortalOrigin names none: the server's own TAMGA_CONSOLE_ORIGIN
+// default.
+const DefaultPortalOrigin = "https://console.tamga.sh"
+
+// WithPortalOrigin sets the Origin header sent with a session-cookie
+// credential. The server treats a cookie whose Origin is not exactly its
+// TAMGA_CONSOLE_ORIGIN as no credential at all, so this must match it byte for
+// byte: scheme, host and port, with no trailing slash. It has no effect on any
+// other auth transport, which never sends Origin. An empty value keeps
+// DefaultPortalOrigin.
+func WithPortalOrigin(origin string) Option {
+	return func(c *Client) { c.portalOrigin = origin }
+}
+
+// WithEnvironment selects the environment (an EE feature) every request
+// operates in, by sending Tamga-Environment with the environment's id or code.
+// An empty value sends nothing, which is the default.
+//
+// A server without the Enterprise Edition answers 402 EE_REQUIRED rather than
+// ignoring the header, and an unknown environment is 400 ENVIRONMENT_INVALID. A
+// license key already inherits its license's environment; a bearer token bound
+// to one must name it here. Health is not sent with it, and neither is the
+// credential-free fetch of an artifact from storage.
+func WithEnvironment(idOrCode string) Option {
+	return func(c *Client) { c.environment = idOrCode }
+}
+
 // WithProductID pins the client to one product. Every scoped validation
 // (ValidateByKey, ValidateByID, and so ActivateMachine) then carries
 // scope.product = id unless the caller's own Scope names a product, and the
@@ -164,6 +197,7 @@ func New(accountID string, opts ...Option) (*Client, error) {
 		apiVersion: DefaultAPIVersion,
 		maxRetries: DefaultMaxRetries,
 	}
+	c.builtinHTTP = c.httpClient
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -244,15 +278,39 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body any) 
 		return nil, fmt.Errorf("tamga: build request: %w", err)
 	}
 	c.auth.Apply(req)
+	if origin := c.originFor(c.auth); origin != "" {
+		req.Header.Set("Origin", origin)
+	}
 	req.Header.Set("Tamga-Version", sanitizeVersion(c.apiVersion))
 	if c.otp != "" {
 		req.Header.Set("Tamga-OTP", c.otp)
 	}
 	req.Header.Set("User-Agent", userAgent)
+	if c.environment != "" {
+		req.Header.Set("Tamga-Environment", c.environment)
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", contentTypeJSONAPI)
 	}
 	return req, nil
+}
+
+// originFor returns the Origin a request carrying auth needs, or "" for none.
+//
+// Only the session cookie gets one. The server downgrades a cookie whose Origin
+// does not match its console_origin to unauthenticated, while any Origin at all
+// makes GET quick-validate skip its last_validated_at write, so sending it with
+// another transport would be a regression.
+func (c *Client) originFor(auth AuthTransport) string {
+	switch auth.(type) {
+	case SessionCookieAuth, *SessionCookieAuth:
+		if c.portalOrigin != "" {
+			return c.portalOrigin
+		}
+		return DefaultPortalOrigin
+	default:
+		return ""
+	}
 }
 
 // do sends req and returns the raw *http.Response for the caller to

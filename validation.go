@@ -102,6 +102,10 @@ const (
 	// ValidationCodeVersionScopeMismatch unreachable by construction, for
 	// the same reason as CHECKSUM_SCOPE_MISMATCH. ⛔ unreachable.
 	ValidationCodeVersionScopeMismatch ValidationCode = "VERSION_SCOPE_MISMATCH"
+	// ValidationCodeCloneDetected is reported for a cloned machine by a
+	// validation scoped to its fingerprint, only under a policy whose
+	// clone_response is RESTRICT, after its grace period.
+	ValidationCodeCloneDetected ValidationCode = "CLONE_DETECTED"
 )
 
 // ValidationMeta is the `{ts, valid, detail, code}` object returned

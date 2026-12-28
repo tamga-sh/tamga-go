@@ -215,8 +215,9 @@ func (h HardwareFingerprint) fingerprintInput() (string, map[string]any) {
 }
 
 // FingerprintInput is a machine fingerprint together with the activation
-// metadata that describes it. It is implemented by HardwareFingerprint and
-// CustomFingerprint and cannot be implemented outside this package.
+// metadata that describes it. It is implemented by HardwareFingerprint,
+// CustomFingerprint and InstallationIdentity and cannot be implemented outside
+// this package.
 type FingerprintInput interface {
 	fingerprintInput() (value string, metadata map[string]any)
 }

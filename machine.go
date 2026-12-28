@@ -88,11 +88,18 @@ type MachineAttributes struct {
 	// FingerprintStrength is the server's rating of the fingerprint.
 	// FingerprintStrengthUnreported when the response carries none.
 	FingerprintStrength FingerprintStrength `json:"fingerprint_strength"`
-	Fingerprint         string              `json:"fingerprint"`
-	HeartbeatStatus     HeartbeatStatus     `json:"heartbeat_status"`
-	Created             string              `json:"created"`
-	Updated             string              `json:"updated"`
-	Metadata            json.RawMessage     `json:"metadata"`
+	// CloneStatus is the server's clone verdict from the heartbeat sequence
+	// (see PingHeartbeatWithSequence); "" from a server that does not track it.
+	CloneStatus     CloneStatus `json:"clone_status"`
+	CloneDetectedAt *string     `json:"clone_detected_at"`
+	// SequenceDuplicateCount counts heartbeats that presented the previous
+	// sequence value again; nil when the server does not report it.
+	SequenceDuplicateCount *int64          `json:"sequence_duplicate_count"`
+	Fingerprint            string          `json:"fingerprint"`
+	HeartbeatStatus        HeartbeatStatus `json:"heartbeat_status"`
+	Created                string          `json:"created"`
+	Updated                string          `json:"updated"`
+	Metadata               json.RawMessage `json:"metadata"`
 	// FingerprintBelowMinimum is true when FingerprintStrength ranks below
 	// the machine's policy's FingerprintMinStrength as it is NOW, so editing
 	// the policy re-flags machines created under the old minimum. Always
@@ -529,10 +536,12 @@ func (c *Client) ResetHeartbeat(ctx context.Context, machineID string) (*Machine
 // Observe it with WithHeartbeatOnTick and errors.Is(err, ErrNotFound).
 // See HeartbeatStatus's doc comment for the full server-side story.
 type HeartbeatScheduler struct {
-	client    *Client
-	onTick    func(*Machine, error)
-	machineID string
-	interval  time.Duration
+	client     *Client
+	onTick     func(*Machine, error)
+	onSequence func(HeartbeatSequence)
+	identity   *InstallationIdentity
+	machineID  string
+	interval   time.Duration
 }
 
 // DefaultHeartbeatInterval is machineHeartbeatWindow/3 — the recommended
@@ -620,7 +629,7 @@ func (s *HeartbeatScheduler) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
-			machine, err := s.client.PingHeartbeat(ctx, s.machineID)
+			machine, err := s.ping(ctx)
 			if s.onTick != nil {
 				s.onTick(machine, err)
 			}

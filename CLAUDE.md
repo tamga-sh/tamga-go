@@ -34,7 +34,7 @@ tamga-go/
 ├── machine.go                  # Machine/Component/Process CRUD + heartbeats
 ├── machine_read.go             # Machine get/list/update, fingerprint lookup, re-activation
 ├── process_read.go             # Machine process listing, process delete, scheduler disposal
-├── validation.go               # ValidationCode string enum (24 values)
+├── validation.go               # ValidationCode string enum (25 values)
 ├── entitlement.go              # Entitlement resource, HasEntitlement + cache
 ├── policy.go                   # LicenseScheme/OverageStrategy/heartbeat enums
 ├── policy_read.go              # Policy/license reads + policy-derived heartbeat window
@@ -44,6 +44,9 @@ tamga-go/
 ├── checkout_machine.go         # .machine parse/verify — ML-DSA-87 + HKDF
 ├── signing_key.go              # signing-keys resource, KeyID(kid) derivation, SigningKeySet
 ├── checkout_key_set.go         # VerifyWithKeySet for both file types — survives key rotation
+├── artifact_verify.go          # checksum/size-verified artifact downloads
+├── installation.go             # InstallationIdentity (tamga-install-v1), stored through StateBackend
+├── heartbeat_sequence.go       # sequenced heartbeat, per-process boot nonce, clone status
 ├── offline.go, offline_*.go    # offline (air-gapped) activation, module 21: OfflineActivator, tor1 request builder,
 │                               # sealed state + StateBackend/FileStateBackend, .tamga bundle import/verify
 ├── proof.go                    # offline proof generation (the v3 verifier is proof_v3.go)
@@ -188,6 +191,10 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   has no heartbeat status, so a `CreateProcess` row lives until a client deletes it and keeps
   counting against `policy.max_processes`. `DeleteProcess` and
   `(*ProcessHeartbeatScheduler).Dispose` are the only cleanup — pair every create with one.
+- **The heartbeat sequence is persisted before the call returns** (`heartbeat_sequence.go`), is bound
+  to the machine id it was issued for, and the boot nonce is never stored. A nil identity sends no
+  body at all. `live_server_test.go` is the only test that needs a server (three `TAMGA_TEST_*` env
+  vars); it skips without them.
 - **429 handling already ships — extend it, don't re-invent it.** `client.go`'s `do()` retries a
   throttled request transparently: `parseRetryAfter` reads `Retry-After` as delta-seconds,
   `retryDelay` caps it at 60s and otherwise falls back to jittered exponential backoff, and
@@ -265,7 +272,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   caveat lives in `TestPolicyHeartbeatInterval_LossesTolerablePerWindow`'s comment: if the server
   ever compares sub-second, every row there loses one from its count and window `1` becomes a
   genuine boundary case.
-- **Model all 24 `ValidationCode` values, but only 16 are reachable today** (`validation.go`
+- **Model every `ValidationCode` value (25, `CLONE_DETECTED` included), not only the reachable ones** (`validation.go`
   already encodes this — see its doc comment for the exact split). Do not write example code or
   documentation implying `BANNED`, `HEARTBEAT_DEAD`, or the other ⛔ values can come back from a
   live call — they can't, yet. `ENTITLEMENTS_MISSING` and `FINGERPRINT_SCOPE_MISMATCH` are no
@@ -319,7 +326,7 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
   links to reveal the truncation. `ListComponents`/`ListEntitlements` send an explicit
   `limit=100` (`serverMaxPageLimit`) when `ListOptions.Limit` is unset.
 - **`QuickValidate` skips its `last_validated_at` write when the request carries `Origin`**, and
-  the response is identical either way. This SDK never sets `Origin`, but a proxy can; if the
+  the response is identical either way. This SDK sets `Origin` only with the session-cookie transport (`client.go::originFor`), but a proxy can; if the
   write must be guaranteed, use `ValidateByID`, whose POST route has no `Origin` branch.
 - **Policy `overage_strategy`/`heartbeat_resurrection_strategy` defaults are not real enum
   values.** Freshly created policies default to `"DENY_ACCESS"` / `"NO_RESURRECTION"` — neither
@@ -392,8 +399,9 @@ server-internal (analytics storage, edition gating) and don't apply to any SDK.
 - **Redirects and body size.** Every API response is size-capped (`http_hardening.go`) and API
   calls refuse redirects to another host or from https to http; the artifact download path keeps
   its own `noRedirectClient`/credential-free fetch.
-- **Do not implement a `Tamga-Environment` request header.** Planned EE feature; no server code
-  path reads it yet.
+- **`Tamga-Environment` is implemented** (`client.go::WithEnvironment`, EE on the server). It is
+  sent on every authenticated API request, never on `Health` (which stays credential-free) and
+  never on the presigned storage fetch.
 
 ## Critical Dependency Notes
 
